@@ -1,8 +1,27 @@
 # UIA Inspector
 
-A Windows command-line shell for searching and inspecting the accessibility elements exposed by another app. The Rust library owns indexing, scheduling, inspection, and highlighting. The CLI formats results and manages the terminal session. A future desktop UI can use the same library.
+A Windows inspector for the accessibility elements exposed by another app. The shared Rust core owns indexing, scheduling, inspection, highlighting, and watches. The portable CLI and the Tauri desktop app each run an independent inspection session.
 
-## Run on Windows
+## Desktop app and downloads
+
+Build both Windows x64 downloads from the repository root:
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+The script uses the Windows Rust toolchain, Microsoft C++ Build Tools, and Node.js with npm. It writes the downloads to `target/dist/`.
+
+| Download | Contents |
+| --- | --- |
+| `uiaui-cli-windows-x64.zip` | Extract and run `uiaui.exe` directly from a terminal. |
+| `uiaui-desktop-windows-x64-setup.exe` | Installs UIA Inspector for the current user. Select **Install command-line tool** to install the same CLI and add it to the user PATH for new terminals. |
+
+The desktop installer provisions WebView2 when needed. The local builds are unsigned. Run the desktop app in development with `npm ci` followed by `npm run tauri dev` from `desktop/`.
+
+Desktop preferences are stored per user. The target picker starts without an attached target. Choose a process or a window, then use the Inspector’s shared selection to navigate between search results, the tree, live details, highlights, and watches. Settings and Diagnostics are available from the application menu.
+
+## Run the CLI on Windows
 
 Use a stable Rust toolchain for Windows and the Microsoft C++ Build Tools with the Windows SDK. From a terminal in this directory, run:
 
