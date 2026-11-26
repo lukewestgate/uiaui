@@ -21,7 +21,7 @@ search [text]            Search indexed Names and AutomationIds
 more                     Show the next page of results
 children [id]            Show indexed roots or an element's children
 dump [id]                Print the indexed tree or an element's subtree
-inspect <id> [--details] Read live properties and optional patterns
+inspect <id> [--details] Read live properties and supported patterns
 highlight <id>           Highlight current bounds for two seconds
 refresh [id]             Queue a refresh of the scope or a branch
 status                   Show coverage and freshness
@@ -545,17 +545,31 @@ fn live_text(id: u64, response: LiveReply) -> String {
                 ("Name", element.name),
                 ("AutomationId", element.automation_id),
                 ("Control type", element.control_type),
-            ]
-            .into_iter()
-            .chain(inspection.properties)
-            {
+            ] {
                 let _ = write!(output, "\n  {label:<22} {}", property(value.as_deref()));
+            }
+            if !inspection.properties.is_empty() {
+                let _ = write!(output, "\n\nUIA properties");
+                let width = inspection
+                    .properties
+                    .iter()
+                    .map(|(label, _)| label.chars().count())
+                    .max()
+                    .unwrap_or(22)
+                    .min(56);
+                for (label, value) in inspection.properties {
+                    let _ = write!(
+                        output,
+                        "\n  {:<width$}  {}",
+                        safe(&label),
+                        property(Some(&value))
+                    );
+                }
             }
             if !inspection.patterns.is_empty() {
                 let _ = write!(
                     output,
-                    "\n  {:<22} {}",
-                    "Supported patterns",
+                    "\n\nSupported patterns\n  {}",
                     inspection.patterns.join(", ")
                 );
             }

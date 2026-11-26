@@ -26,6 +26,10 @@ highlight 17
 
 Use a selector from your own `targets` output and the number from an element's `[#id]` label. Process selections follow the process's top-level windows. Window selections stay scoped to the chosen window.
 
+To search by AutomationId, type `search SaveButton` with the ID you want. Search checks both Name and AutomationId and puts exact AutomationId matches first.
+
+`inspect <id> --details` reads the selected element's exposed UIA properties, including bounds, IDs, accessibility metadata, and readable pattern values. It lists supported patterns separately. The properties available depend on the target's UIA provider.
+
 `dump` prints the full indexed tree and `dump <id>` prints just that subtree. `children` lists indexed roots and `children <id>` shows one level beneath an element. `more` pages through the last search or children listing. Run the command again to pick up updates. `help` lists every command and `quit` exits.
 
 Live operations return a request number in an interactive terminal. Their replies arrive under that number while the prompt stays available. Up and Down recall commands from the current run. The shell also accepts one command per line on redirected stdin and waits up to 15 seconds for each live reply in that mode.

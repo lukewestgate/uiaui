@@ -50,7 +50,7 @@ pub struct Status {
 #[derive(Debug)]
 pub struct Inspection {
     pub element: Element,
-    pub properties: Vec<(&'static str, Option<String>)>,
+    pub properties: Vec<(String, String)>,
     pub patterns: Vec<String>,
 }
 

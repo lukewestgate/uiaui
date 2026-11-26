@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface, PWSTR};
 
+mod details;
 mod events;
 pub(crate) mod overlay;
 pub(crate) use events::{Subscription, cached_runtime};
@@ -185,7 +186,7 @@ pub(crate) struct Automation {
     pub client: UIAutomation,
     pub walker: UITreeWalker,
     pub cache: UICacheRequest,
-    details: UICacheRequest,
+    details: details::DetailReader,
     events: UICacheRequest,
     _com: Com,
 }
@@ -202,15 +203,6 @@ const INDEX_PROPERTIES: &[UIProperty] = &[
     UIProperty::AutomationId,
     UIProperty::ControlType,
     UIProperty::RuntimeId,
-];
-
-const DETAIL_PROPERTIES: &[(&str, UIA_PROPERTY_ID)] = &[
-    ("Class", UIA_ClassNamePropertyId),
-    ("Framework", UIA_FrameworkIdPropertyId),
-    ("Help text", UIA_HelpTextPropertyId),
-    ("Enabled", UIA_IsEnabledPropertyId),
-    ("Off-screen", UIA_IsOffscreenPropertyId),
-    ("Keyboard focusable", UIA_IsKeyboardFocusablePropertyId),
 ];
 
 const PATTERNS: &[(&str, UIA_PROPERTY_ID)] = &[
@@ -275,10 +267,7 @@ const PATTERNS: &[(&str, UIA_PROPERTY_ID)] = &[
     ("Window", UIA_IsWindowPatternAvailablePropertyId),
 ];
 
-pub(crate) struct Details {
-    pub properties: Vec<(&'static str, Option<String>)>,
-    pub patterns: Vec<String>,
-}
+pub(crate) use details::Details;
 
 impl Automation {
     pub fn new() -> Result<Self, String> {
@@ -296,14 +285,7 @@ impl Automation {
             cache.add_property(*property).map_err(ui_error)?;
         }
         let events = events::event_cache(&client)?;
-        let details = client.create_cache_request().map_err(ui_error)?;
-        details
-            .set_tree_filter(client.create_true_condition().map_err(ui_error)?)
-            .map_err(ui_error)?;
-        let raw: &IUIAutomationCacheRequest = details.as_ref();
-        for &(_, property) in DETAIL_PROPERTIES.iter().chain(PATTERNS) {
-            unsafe { raw.AddProperty(property) }.map_err(|e| e.to_string())?;
-        }
+        let details = details::DetailReader::new();
         Ok(Self {
             client,
             walker,
@@ -346,28 +328,7 @@ impl Automation {
     }
 
     pub fn more_details(&self, node: &UIElement) -> Result<Details, String> {
-        let node = node.build_updated_cache(&self.details).map_err(ui_error)?;
-        let properties = DETAIL_PROPERTIES
-            .iter()
-            .map(|&(label, property)| {
-                let value = match cached_value(&node, property)? {
-                    Value::STRING(value) => Some(value),
-                    Value::BOOL(value) => Some(value.to_string()),
-                    _ => None,
-                };
-                Ok((label, value))
-            })
-            .collect::<Result<_, String>>()?;
-        let mut patterns = Vec::new();
-        for &(name, property) in PATTERNS {
-            if matches!(cached_value(&node, property)?, Value::BOOL(true)) {
-                patterns.push(name.to_owned());
-            }
-        }
-        Ok(Details {
-            properties,
-            patterns,
-        })
+        self.details.read(&self.client, node)
     }
 }
 
