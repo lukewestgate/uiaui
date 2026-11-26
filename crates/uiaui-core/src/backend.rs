@@ -1,4 +1,4 @@
-use crate::platform::overlay::{self, Overlay};
+use crate::platform::overlay::{self, Overlay, OverlayStyle};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
 use crate::tracking::{Properties, WatchPin};
@@ -21,6 +21,18 @@ const EVENT_DELAY: Duration = Duration::from_millis(100);
 pub struct Config {
     pub reconcile_min: Duration,
     pub reconcile_max: Duration,
+    pub tree_view: TreeView,
+    pub background: bool,
+    pub events: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub enum TreeView {
+    #[default]
+    Raw,
+    Control,
 }
 
 impl Default for Config {
@@ -28,11 +40,15 @@ impl Default for Config {
         Self {
             reconcile_min: Duration::from_secs(10),
             reconcile_max: Duration::from_secs(120),
+            tree_view: TreeView::Raw,
+            background: true,
+            events: true,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Connection {
     Indexing,
     Refreshing,
@@ -41,7 +57,8 @@ pub enum Connection {
     Detached,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Status {
     pub connection: Connection,
     pub partial: bool,
@@ -49,9 +66,11 @@ pub struct Status {
     pub pending: usize,
     pub error: Option<String>,
     pub event_warning: bool,
+    pub paused: bool,
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Inspection {
     pub element: Element,
     pub properties: Vec<(String, String)>,
@@ -59,6 +78,11 @@ pub struct Inspection {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(tag = "kind", content = "data", rename_all = "camelCase")
+)]
 pub enum LiveReply {
     Inspection(Inspection),
     RefreshQueued,
@@ -69,6 +93,7 @@ pub enum LiveReply {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Highlights {
     pub visible_for: Duration,
     pub held: bool,
@@ -124,6 +149,9 @@ impl Session {
     pub fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
         self.0.index.snapshot()
     }
+    pub fn revision(&self) -> u64 {
+        self.0.index.revision()
+    }
     pub fn element(&self, id: ElementId) -> Option<Arc<Element>> {
         self.0.index.element(id)
     }
@@ -174,6 +202,7 @@ enum Operation {
 enum Command {
     Attach(Session),
     Detach,
+    Configure(Config),
     Live(u64, Operation, mpsc::Sender<Res<LiveReply>>),
     Shutdown,
 }
@@ -192,12 +221,7 @@ impl Backend {
     }
 
     pub fn with_config(config: Config) -> Res<Self> {
-        if config.reconcile_min.is_zero()
-            || config.reconcile_max < config.reconcile_min
-            || config.reconcile_max > Duration::from_secs(86_400)
-        {
-            return Err("Reconciliation requires 0 < minimum ≤ maximum ≤ 24 hours.".into());
-        }
+        validate_config(config)?;
         let (sender, receiver) = mpsc::channel();
         let overlay = Overlay::new()?;
         let renderer = overlay.clone();
@@ -221,6 +245,21 @@ impl Backend {
         self.session.as_ref()
     }
 
+    pub fn configure(&mut self, config: Config) -> Res<()> {
+        validate_config(config)?;
+        if let Some(session) = self.session()
+            && session.0.config.tree_view == config.tree_view
+        {
+            self.send(Command::Configure(config))?;
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    pub fn overlay_style(&self, style: OverlayStyle) {
+        self.overlay.set_style(style);
+    }
+
     pub fn attach(&mut self, target: Target) -> Res<Session> {
         self.overlay.clear();
         if let Some(old) = self.session.take() {
@@ -237,6 +276,7 @@ impl Backend {
                 pending: 0,
                 error: None,
                 event_warning: false,
+                paused: !self.config.background,
             }),
             diagnostics: Mutex::new(Diagnostics::default()),
             attached_at: Instant::now(),
@@ -327,6 +367,16 @@ impl Drop for Backend {
     }
 }
 
+fn validate_config(config: Config) -> Res<()> {
+    if config.reconcile_min.is_zero()
+        || config.reconcile_max < config.reconcile_min
+        || config.reconcile_max > Duration::from_secs(86_400)
+    {
+        return Err("Reconciliation requires 0 < minimum ≤ maximum ≤ 24 hours.".into());
+    }
+    Ok(())
+}
+
 struct Node {
     ui: UIElement,
     row: Element,
@@ -367,6 +417,7 @@ enum Progress {
 
 struct Attached {
     session: Session,
+    config: Config,
     next_id: ElementId,
     windows: BTreeMap<ElementId, Root>,
     nodes: BTreeMap<ElementId, Node>,
@@ -472,6 +523,11 @@ fn handle(
             }
         }
         Command::Detach => *active = None,
+        Command::Configure(config) => {
+            if let Some(attached) = active {
+                attached.configure(config);
+            }
+        }
         Command::Live(id, operation, sender) => {
             let result = match (automation, active.as_mut().filter(|a| a.session.id() == id)) {
                 (Ok(automation), Some(attached))
@@ -510,8 +566,10 @@ fn handle(
 
 impl Attached {
     fn new(session: Session, overlay: Overlay) -> Self {
+        let config = session.0.config;
         Self {
             session,
+            config,
             next_id: 1,
             windows: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -530,6 +588,26 @@ impl Attached {
         }
     }
 
+    fn configure(&mut self, config: Config) {
+        let previous = self.config;
+        self.config = config;
+        let now = Instant::now();
+        for root in self.windows.values_mut() {
+            if previous.events != config.events {
+                root.subscription = None;
+                root.registration_failed = false;
+                root.next_registration = now;
+            }
+            if previous.reconcile_min != config.reconcile_min
+                || previous.reconcile_max != config.reconcile_max
+            {
+                root.interval = config.reconcile_min;
+                root.reconcile_at = now + root.interval;
+            }
+        }
+        self.update_status();
+    }
+
     fn allocate(&mut self) -> ElementId {
         let id = self.next_id;
         self.next_id += 1;
@@ -538,6 +616,7 @@ impl Attached {
 
     fn update_status(&self) {
         let mut status = self.session.0.status.lock().unwrap();
+        status.paused = !self.config.background;
         if matches!(
             status.connection,
             Connection::Unavailable | Connection::Detached
@@ -621,8 +700,8 @@ impl Attached {
                     subscription: None,
                     registration_failed: false,
                     next_registration: now,
-                    interval: self.session.0.config.reconcile_min,
-                    reconcile_at: now + self.session.0.config.reconcile_min,
+                    interval: self.config.reconcile_min,
+                    reconcile_at: now + self.config.reconcile_min,
                 },
             );
             self.jobs.schedule(id, Priority::Discovery, now);
@@ -722,16 +801,26 @@ impl Attached {
         let picked_tracking = self.track_highlight(automation, now);
         let picked_watch = self.track_watch(automation, now);
         self.events(automation, now);
-        let Some((branch, priority)) = self.jobs.pop(now, oldest) else {
+        let Some((branch, priority)) = self.jobs.pop_allowed(now, oldest, !self.config.background)
+        else {
             self.update_status();
             return picked_tracking || picked_watch;
         };
-        if self.scans.keys().any(|&other| {
-            other != branch && (self.contains(other, branch) || self.contains(branch, other))
-        }) {
+        let overlapping: Vec<_> = self
+            .scans
+            .keys()
+            .copied()
+            .filter(|&other| {
+                other != branch && (self.contains(other, branch) || self.contains(branch, other))
+            })
+            .collect();
+        if !overlapping.is_empty() && self.config.background {
             self.jobs
                 .schedule(branch, priority, now + Duration::from_millis(15));
             return true;
+        }
+        for other in overlapping {
+            self.scans.remove(&other);
         }
         let start = Instant::now();
         let result = self.step(automation, branch, priority);
@@ -753,13 +842,16 @@ impl Attached {
                 diagnostics.last_update = Some(SystemTime::now());
                 match priority {
                     Priority::Discovery => &mut diagnostics.discovery,
-                    Priority::Dirty => &mut diagnostics.refresh,
-                    Priority::Reconcile => &mut diagnostics.reconciliation,
+                    Priority::Explicit | Priority::Dirty => &mut diagnostics.refresh,
+                    Priority::Reconcile => {
+                        diagnostics.last_reconciled = diagnostics.last_update;
+                        &mut diagnostics.reconciliation
+                    }
                 }
                 .record(elapsed);
                 drop(diagnostics);
                 if let Some(root) = self.windows.get_mut(&branch) {
-                    let config = self.session.0.config;
+                    let config = self.config;
                     root.interval = if changed {
                         config.reconcile_min
                     } else if priority == Priority::Reconcile {
@@ -801,7 +893,8 @@ impl Attached {
         let mut hints = 0;
         let mut attempted_registration = false;
         for (&window, root) in &mut self.windows {
-            if !attempted_registration
+            if self.config.events
+                && !attempted_registration
                 && now >= root.next_registration
                 && (root.subscription.is_none() || root.registration_failed)
                 && let Some(node) = self.nodes.get(&window)
@@ -815,7 +908,7 @@ impl Attached {
                     work.insert(window);
                 }
                 root.registration_failed = !errors.is_empty();
-                root.next_registration = now + self.session.0.config.reconcile_min;
+                root.next_registration = now + self.config.reconcile_min;
                 for error in errors {
                     self.session.error(format!("Window {window}: {error}"));
                 }
@@ -843,7 +936,7 @@ impl Attached {
                     work.insert(branch);
                 }
             }
-            if root.complete && now >= root.reconcile_at {
+            if self.config.background && root.complete && now >= root.reconcile_at {
                 self.jobs.schedule(window, Priority::Reconcile, now);
                 root.reconcile_at = now + root.interval;
             }
@@ -948,7 +1041,9 @@ impl Attached {
             };
             let parent = &scan.staged[&cursor.parent];
             let anchor = cursor.previous.as_ref().unwrap_or(&parent.ui);
-            let Some(ui) = automation.next(anchor, cursor.previous.is_some())? else {
+            let Some(ui) =
+                automation.next(anchor, cursor.previous.is_some(), self.config.tree_view)?
+            else {
                 scan.queue.pop_front();
                 if Instant::now() >= budget {
                     break;
@@ -1100,6 +1195,7 @@ impl Attached {
                 };
                 for id in branches {
                     self.invalidate(id);
+                    self.jobs.schedule(id, Priority::Explicit, Instant::now());
                 }
                 self.update_status();
                 Ok(LiveReply::RefreshQueued)
@@ -1388,7 +1484,7 @@ impl Attached {
     ) -> Res<Inspection> {
         let (ui, element) = self.revalidate(automation, id)?;
         if let Some(root) = self.windows.get_mut(&element.window) {
-            root.interval = self.session.0.config.reconcile_min;
+            root.interval = self.config.reconcile_min;
             root.reconcile_at = root.reconcile_at.min(Instant::now() + root.interval);
         }
         let mut result = Inspection {
@@ -1456,7 +1552,7 @@ impl Attached {
                 }
                 if let Some(parent) = row.parent {
                     let current = automation
-                        .walker
+                        .walker(self.config.tree_view)
                         .get_parent(&ui)
                         .map_err(platform::ui_error)?;
                     if !automation

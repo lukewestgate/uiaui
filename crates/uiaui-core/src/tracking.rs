@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub(crate) type Properties = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct WatchOptions {
     pub fields: Vec<String>,
     pub interval: Duration,
@@ -47,6 +48,7 @@ impl WatchOptions {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct WatchInfo {
     pub element: ElementId,
     pub options: WatchOptions,
@@ -54,6 +56,7 @@ pub struct WatchInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PropertyChange {
     pub field: String,
     pub previous: Option<String>,
@@ -61,6 +64,7 @@ pub struct PropertyChange {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct WatchUpdate {
     pub element: ElementId,
     pub changes: Vec<PropertyChange>,

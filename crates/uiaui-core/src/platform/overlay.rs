@@ -1,13 +1,14 @@
 use crate::ElementId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, ERROR, EnumDisplayMonitors, HDC,
-    HMONITOR, HRGN, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateSolidBrush, DC_BRUSH, DeleteObject, ERROR,
+    EnumDisplayMonitors, FillRect, GetStockObject, HBRUSH, HDC, HMONITOR, HRGN, InvalidateRect,
+    RGN_OR, SetDCBrushColor, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -19,10 +20,28 @@ use windows::core::{BOOL, Error, PCWSTR, w};
 
 pub(crate) const VISIBLE_FOR: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OverlayStyle {
+    pub rgb: [u8; 3],
+    pub thickness: u8,
+    pub labels: bool,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            rgb: [255, 234, 64],
+            thickness: 3,
+            labels: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Overlay {
     generation: Arc<AtomicU64>,
     sender: mpsc::Sender<Draw>,
+    style: Arc<Mutex<OverlayStyle>>,
 }
 
 struct Draw {
@@ -37,11 +56,21 @@ impl Overlay {
         let (sender, receiver) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
         let live_generation = generation.clone();
+        let style = Arc::new(Mutex::new(OverlayStyle::default()));
+        let live_style = style.clone();
         thread::Builder::new()
             .name("uia-highlight".into())
-            .spawn(move || run(receiver, &live_generation))
+            .spawn(move || run(receiver, &live_generation, &live_style))
             .map_err(|error| format!("Starting highlight thread: {error}"))?;
-        Ok(Self { generation, sender })
+        Ok(Self {
+            generation,
+            sender,
+            style,
+        })
+    }
+
+    pub fn set_style(&self, style: OverlayStyle) {
+        *self.style.lock().unwrap() = style;
     }
 
     pub fn clear(&self) -> u64 {
@@ -87,7 +116,7 @@ impl Overlay {
     }
 }
 
-fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
+fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64, style: &Mutex<OverlayStyle>) {
     let renderer = Renderer::new();
     let mut windows = BTreeMap::<isize, Window>::new();
     let mut active: Option<Frame> = None;
@@ -120,12 +149,15 @@ fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
                     .map_err(Clone::clone)
                     .and_then(|renderer| {
                         let monitors = monitors()?;
-                        let shown = renderer.draw(&draw.bounds, &monitors, &mut windows)?;
+                        let current_style = *style.lock().unwrap();
+                        let shown =
+                            renderer.draw(&draw.bounds, &monitors, &mut windows, current_style)?;
                         active = Some(Frame {
                             generation: draw.generation,
                             expires: draw.lifetime.map(|duration| Instant::now() + duration),
                             bounds: draw.bounds,
                             monitors,
+                            style: current_style,
                         });
                         Ok(shown)
                     });
@@ -138,15 +170,22 @@ fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if Instant::now() >= next_layout_check {
                     next_layout_check = Instant::now() + Duration::from_millis(250);
+                    let current_style = *style.lock().unwrap();
                     if let (Ok(renderer), Some(frame)) = (&renderer, active.as_mut())
                         && frame.expires.is_none()
                         && let Ok(layout) = monitors()
-                        && (layout != frame.monitors || windows.values().any(Window::dpi_changed))
+                        && (current_style != frame.style
+                            || layout != frame.monitors
+                            || windows.values().any(Window::dpi_changed))
                     {
-                        if renderer.draw(&frame.bounds, &layout, &mut windows).is_err() {
+                        if renderer
+                            .draw(&frame.bounds, &layout, &mut windows, current_style)
+                            .is_err()
+                        {
                             windows.clear();
                         } else {
                             frame.monitors = layout;
+                            frame.style = current_style;
                         }
                     }
                 }
@@ -161,13 +200,14 @@ struct Frame {
     expires: Option<Instant>,
     bounds: Vec<(ElementId, RECT)>,
     monitors: Vec<(isize, RECT)>,
+    style: OverlayStyle,
 }
 
 struct Renderer {
     instance: HINSTANCE,
     class: Vec<u16>,
 }
-struct Window(HWND, u32);
+struct Window(HWND, u32, Vec<HWND>);
 
 impl Window {
     fn dpi_changed(&self) -> bool {
@@ -181,6 +221,17 @@ unsafe extern "system" fn paint_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_ERASEBKGND {
+        let hdc = HDC(wparam.0 as *mut _);
+        let mut rect = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                SetDCBrushColor(hdc, COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32));
+                FillRect(hdc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+                return LRESULT(1);
+            }
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -252,13 +303,41 @@ impl Renderer {
         bounds: &[(ElementId, RECT)],
         monitors: &[(isize, RECT)],
         windows: &mut BTreeMap<isize, Window>,
+        style: OverlayStyle,
     ) -> Result<HashSet<ElementId>, String> {
         let mut previous = std::mem::take(windows);
         let mut shown = HashSet::new();
         for &(monitor_id, monitor) in monitors {
+            let labels: Vec<_> = bounds
+                .iter()
+                .filter_map(|&(id, bounds)| {
+                    let left = bounds.left;
+                    let top = bounds.top;
+                    (style.labels
+                        && left >= monitor.left
+                        && left < monitor.right
+                        && top >= monitor.top
+                        && top < monitor.bottom)
+                        .then(|| {
+                            let y = top.saturating_sub(20).max(monitor.top);
+                            intersection(
+                                RECT {
+                                    left,
+                                    top: y,
+                                    right: left.saturating_add(90),
+                                    bottom: y.saturating_add(20),
+                                },
+                                monitor,
+                            )
+                            .map(|rect| (id, rect))
+                        })
+                        .flatten()
+                })
+                .collect();
             let visible = bounds
                 .iter()
                 .filter_map(|(_, bounds)| intersection(*bounds, monitor))
+                .chain(labels.iter().map(|(_, rect)| *rect))
                 .reduce(|a, b| RECT {
                     left: a.left.min(b.left),
                     top: a.top.min(b.top),
@@ -268,9 +347,14 @@ impl Renderer {
             let Some(visible) = visible else {
                 continue;
             };
-            if let Some(window) =
-                self.draw_on_monitor(bounds, visible, previous.remove(&monitor_id), &mut shown)?
-            {
+            if let Some(window) = self.draw_on_monitor(
+                bounds,
+                visible,
+                previous.remove(&monitor_id),
+                &mut shown,
+                style,
+                &labels,
+            )? {
                 windows.insert(monitor_id, window);
             }
         }
@@ -283,6 +367,8 @@ impl Renderer {
         visible: RECT,
         existing: Option<Window>,
         shown: &mut HashSet<ElementId>,
+        style: OverlayStyle,
+        labels: &[(ElementId, RECT)],
     ) -> Result<Option<Window>, String> {
         let mut window = if let Some(window) = existing {
             unsafe {
@@ -320,12 +406,14 @@ impl Renderer {
                 )
             }
             .map_err(|e| format!("Creating highlight window: {e}"))?;
-            Window(hwnd, 96)
+            Window(hwnd, 96, Vec::new())
         };
         let hwnd = window.0;
+        let [r, g, b] = style.rgb.map(u32::from);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (r | (g << 8) | (b << 16)) as isize) };
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         window.1 = dpi;
-        let thickness = ((3 * dpi + 48) / 96) as i32;
+        let thickness = ((u32::from(style.thickness.clamp(1, 12)) * dpi + 48) / 96) as i32;
         let region = Region::new(RECT::default())?;
         let mut has_border = false;
         for (id, edge) in bounds.iter().flat_map(|(id, bounds)| {
@@ -350,6 +438,46 @@ impl Renderer {
         if !has_border {
             return Ok(None);
         }
+        for child in window.2.drain(..) {
+            let _ = unsafe { DestroyWindow(child) };
+        }
+        for &(id, rect) in labels.iter().filter(|(id, _)| shown.contains(id)) {
+            let x = rect.left - visible.left;
+            let y = rect.top - visible.top;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            let label = Region::new(RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            })?;
+            if unsafe { CombineRgn(Some(region.0), Some(region.0), Some(label.0), RGN_OR) }.0
+                == ERROR
+            {
+                return Err("Unable to combine the highlight label.".into());
+            }
+            let text: Vec<_> = format!("[#{id}]").encode_utf16().chain([0]).collect();
+            let child = unsafe {
+                CreateWindowExW(
+                    WS_EX_TRANSPARENT,
+                    w!("STATIC"),
+                    PCWSTR(text.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x201),
+                    x,
+                    y,
+                    width,
+                    height,
+                    Some(hwnd),
+                    None,
+                    Some(self.instance),
+                    None,
+                )
+            };
+            if let Ok(child) = child {
+                window.2.push(child);
+            }
+        }
         unsafe {
             if SetWindowRgn(hwnd, Some(region.0), true) == 0 {
                 return Err("Unable to apply the highlight region.".into());
@@ -368,6 +496,7 @@ impl Renderer {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .map_err(|e| format!("Showing highlight: {e}"))?;
+            let _ = InvalidateRect(Some(hwnd), None, true);
         }
         Ok(Some(window))
     }

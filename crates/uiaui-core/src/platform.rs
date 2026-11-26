@@ -1,4 +1,4 @@
-use crate::Element;
+use crate::{Element, TreeView};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
@@ -209,7 +209,8 @@ pub(crate) fn cached_geometry(node: &UIElement, handle: isize) -> Geometry {
 
 pub(crate) struct Automation {
     pub client: UIAutomation,
-    pub walker: UITreeWalker,
+    raw_walker: UITreeWalker,
+    control_walker: UITreeWalker,
     pub cache: UICacheRequest,
     pub tracking_cache: UICacheRequest,
     details: details::DetailReader,
@@ -302,7 +303,8 @@ impl Automation {
             .map_err(|e| e.to_string())?;
         let com = Com;
         let client = UIAutomation::new_direct().map_err(ui_error)?;
-        let walker = client.get_raw_view_walker().map_err(ui_error)?;
+        let raw_walker = client.get_raw_view_walker().map_err(ui_error)?;
+        let control_walker = client.get_control_view_walker().map_err(ui_error)?;
         let cache = client.create_cache_request().map_err(ui_error)?;
         cache
             .set_tree_filter(client.create_true_condition().map_err(ui_error)?)
@@ -323,7 +325,8 @@ impl Automation {
         let details = details::DetailReader::new();
         Ok(Self {
             client,
-            walker,
+            raw_walker,
+            control_walker,
             cache,
             tracking_cache: tracking.into(),
             details,
@@ -338,8 +341,20 @@ impl Automation {
             .map_err(ui_error)
     }
 
-    pub fn next(&self, element: &UIElement, sibling: bool) -> Result<Option<UIElement>, String> {
-        let walker: &IUIAutomationTreeWalker = self.walker.as_ref();
+    pub fn walker(&self, view: TreeView) -> &UITreeWalker {
+        match view {
+            TreeView::Raw => &self.raw_walker,
+            TreeView::Control => &self.control_walker,
+        }
+    }
+
+    pub fn next(
+        &self,
+        element: &UIElement,
+        sibling: bool,
+        view: TreeView,
+    ) -> Result<Option<UIElement>, String> {
+        let walker: &IUIAutomationTreeWalker = self.walker(view).as_ref();
         let element: &IUIAutomationElement = element.as_ref();
         let cache: &IUIAutomationCacheRequest = self.cache.as_ref();
         let vtable = walker.vtable();

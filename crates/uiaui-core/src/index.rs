@@ -15,6 +15,7 @@ pub struct SearchFilter<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Element {
     pub id: ElementId,
     pub parent: Option<ElementId>,
@@ -27,6 +28,7 @@ pub struct Element {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Freshness {
     Indexed,
     Stale,
@@ -43,6 +45,7 @@ struct Data {
     rows: BTreeMap<ElementId, Arc<Element>>,
     stale: HashSet<ElementId>,
     disconnected: bool,
+    revision: u64,
 }
 
 impl Data {
@@ -64,6 +67,9 @@ impl Data {
 pub struct Index(Arc<RwLock<Data>>);
 
 impl Index {
+    pub fn revision(&self) -> u64 {
+        self.0.read().unwrap().revision
+    }
     pub fn len(&self) -> usize {
         self.0.read().unwrap().rows.len()
     }
@@ -160,15 +166,21 @@ impl Index {
         let mut data = self.0.write().unwrap();
         for row in rows {
             data.rows.insert(row.id, Arc::new(row));
+            data.revision = data.revision.wrapping_add(1);
         }
     }
 
     pub(crate) fn mark_stale(&self, branch: ElementId) {
-        self.0.write().unwrap().stale.insert(branch);
+        let mut data = self.0.write().unwrap();
+        if data.stale.insert(branch) {
+            data.revision = data.revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn disconnect(&self) {
-        self.0.write().unwrap().disconnected = true;
+        let mut data = self.0.write().unwrap();
+        data.disconnected = true;
+        data.revision = data.revision.wrapping_add(1);
     }
 
     pub(crate) fn replace_branch(
@@ -200,6 +212,7 @@ impl Index {
         if !keep_stale {
             data.stale.remove(&branch);
         }
+        data.revision = data.revision.wrapping_add(1);
         removed
     }
 }

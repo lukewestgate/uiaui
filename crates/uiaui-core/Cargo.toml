@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 nucleo-matcher = "0.3.1"
+serde = { version = "1", features = ["derive"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = { version = "0.25.3", default-features = false, features = ["event", "input"] }

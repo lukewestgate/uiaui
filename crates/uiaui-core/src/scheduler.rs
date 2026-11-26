@@ -3,6 +3,7 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Priority {
+    Explicit,
     Dirty,
     Discovery,
     Reconcile,
@@ -38,11 +39,21 @@ impl Scheduler {
             });
     }
 
+    #[cfg(test)]
     pub fn pop(&mut self, now: Instant, oldest_first: bool) -> Option<(u64, Priority)> {
+        self.pop_allowed(now, oldest_first, false)
+    }
+
+    pub fn pop_allowed(
+        &mut self,
+        now: Instant,
+        oldest_first: bool,
+        paused: bool,
+    ) -> Option<(u64, Priority)> {
         let key = *self
             .jobs
             .iter()
-            .filter(|(_, job)| job.ready <= now)
+            .filter(|(_, job)| job.ready <= now && (!paused || job.priority == Priority::Explicit))
             .min_by_key(|(_, job)| {
                 (
                     if oldest_first {
