@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/uiaui-core", "crates/uiaui-cli"]
+members = ["crates/uiaui-core", "crates/uiaui-cli", "desktop/src-tauri"]
 default-members = ["crates/uiaui-cli"]
 resolver = "3"
 

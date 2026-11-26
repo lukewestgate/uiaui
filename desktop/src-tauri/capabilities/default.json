@@ -1,0 +1,15 @@
+{
+  "identifier": "default",
+  "description": "Desktop inspector window and clipboard",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-available-monitors",
+    "clipboard-manager:allow-write-text"
+  ]
+}
