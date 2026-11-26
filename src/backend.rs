@@ -1,7 +1,11 @@
 use crate::platform::overlay::{self, Overlay};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
-use crate::{Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter};
+use crate::tracking::{Properties, WatchPin};
+use crate::{
+    Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter, WatchInfo,
+    WatchOptions, WatchStream,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -59,6 +63,9 @@ pub enum LiveReply {
     Inspection(Inspection),
     RefreshQueued,
     Highlighted(Highlights),
+    Watching(WatchInfo),
+    Watches(Vec<WatchInfo>),
+    Unwatched(usize),
 }
 
 #[derive(Debug)]
@@ -159,6 +166,9 @@ enum Operation {
     Inspect(ElementId, bool),
     Refresh(Option<ElementId>),
     Highlight(Vec<ElementId>, u64, bool),
+    Watch(ElementId, WatchPin),
+    Watches,
+    Unwatch(Option<ElementId>),
 }
 
 enum Command {
@@ -277,6 +287,21 @@ impl Backend {
         self.overlay.clear();
     }
 
+    pub fn watch(&self, id: ElementId, options: WatchOptions) -> Res<(Request, WatchStream)> {
+        let options = WatchOptions::new(options.fields, Some(options.interval))?;
+        let (pin, stream) = WatchPin::new(options);
+        self.request(Operation::Watch(id, pin))
+            .map(|request| (request, stream))
+    }
+
+    pub fn watches(&self) -> Res<Request> {
+        self.request(Operation::Watches)
+    }
+
+    pub fn unwatch(&self, id: Option<ElementId>) -> Res<Request> {
+        self.request(Operation::Unwatch(id))
+    }
+
     fn request(&self, operation: Operation) -> Res<Request> {
         let session = self.session().ok_or("Choose a target first.")?.id();
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -355,6 +380,15 @@ struct Attached {
     overlay: Overlay,
     highlighted: Option<(HashSet<ElementId>, u64)>,
     held: Option<HeldHighlight>,
+    watches: BTreeMap<ElementId, WatchPin>,
+    samples: HashMap<ElementId, (Instant, Res<TrackedSample>)>,
+}
+
+#[derive(Clone)]
+struct TrackedSample {
+    ui: UIElement,
+    element: Element,
+    geometry: platform::Geometry,
 }
 
 const HOLD_INTERVAL: Duration = Duration::from_millis(100);
@@ -491,6 +525,8 @@ impl Attached {
             overlay,
             highlighted: None,
             held: None,
+            watches: BTreeMap::new(),
+            samples: HashMap::new(),
         }
     }
 
@@ -608,6 +644,7 @@ impl Attached {
     }
 
     fn remove_node(&mut self, id: ElementId) {
+        self.samples.remove(&id);
         if self
             .highlighted
             .as_ref()
@@ -679,11 +716,15 @@ impl Attached {
             self.update_status();
             return true;
         }
+        self.samples.retain(|_, (sampled, _)| {
+            now.saturating_duration_since(*sampled) < Duration::from_millis(35)
+        });
         let picked_tracking = self.track_highlight(automation, now);
+        let picked_watch = self.track_watch(automation, now);
         self.events(automation, now);
         let Some((branch, priority)) = self.jobs.pop(now, oldest) else {
             self.update_status();
-            return picked_tracking;
+            return picked_tracking || picked_watch;
         };
         if self.scans.keys().any(|&other| {
             other != branch && (self.contains(other, branch) || self.contains(branch, other))
@@ -1029,6 +1070,28 @@ impl Attached {
             Operation::Highlight(ids, generation, hold) => self
                 .highlight(automation, ids, generation, hold)
                 .map(LiveReply::Highlighted),
+            Operation::Watch(id, mut pin) => {
+                if !self.nodes.contains_key(&id) && !self.watches.contains_key(&id) {
+                    return Err("Unknown element ID.".into());
+                }
+                pin.observe(id, self.watch_sample(automation, id, &pin.options).ok());
+                let info = pin.info(id);
+                self.watches.insert(id, pin);
+                Ok(LiveReply::Watching(info))
+            }
+            Operation::Watches => Ok(LiveReply::Watches(
+                self.watches.iter().map(|(&id, pin)| pin.info(id)).collect(),
+            )),
+            Operation::Unwatch(id) => {
+                let count = if let Some(id) = id {
+                    usize::from(self.watches.remove(&id).is_some())
+                } else {
+                    let count = self.watches.len();
+                    self.watches.clear();
+                    count
+                };
+                Ok(LiveReply::Unwatched(count))
+            }
             Operation::Refresh(branch) => {
                 let branches = match branch {
                     Some(id) if self.nodes.contains_key(&id) => vec![id],
@@ -1114,12 +1177,135 @@ impl Attached {
         id: ElementId,
         foreground: bool,
     ) -> Res<Bounds> {
-        let (ui, row) = self.validate(automation, id, foreground)?;
-        let rect = platform::live_bounds(&ui, self.windows[&row.window].handle)?;
+        let rect = if foreground {
+            let (ui, row) = self.revalidate(automation, id)?;
+            platform::live_bounds(&ui, self.windows[&row.window].handle)?
+        } else {
+            let sample = self.tracked_sample(automation, id)?;
+            if sample.geometry.visible == Some(false) {
+                return Err("The element is off-screen.".into());
+            }
+            sample
+                .geometry
+                .bounds
+                .ok_or("The element has no readable bounds.")?
+        };
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return Err("The element has unusable bounds.".into());
         }
         Ok(rect)
+    }
+
+    fn tracked_sample(&mut self, automation: &Automation, id: ElementId) -> Res<TrackedSample> {
+        if let Some((sampled, result)) = self.samples.get(&id)
+            && sampled.elapsed() < Duration::from_millis(35)
+        {
+            return result.clone();
+        }
+        let result = self.validate(automation, id, false).map(|(ui, element)| {
+            let geometry = platform::cached_geometry(&ui, self.windows[&element.window].handle);
+            TrackedSample {
+                ui,
+                element,
+                geometry,
+            }
+        });
+        self.samples.insert(id, (Instant::now(), result.clone()));
+        result
+    }
+
+    fn watch_sample(
+        &mut self,
+        automation: &Automation,
+        id: ElementId,
+        options: &WatchOptions,
+    ) -> Res<Properties> {
+        let sample = self.tracked_sample(automation, id)?;
+        let full = options.fields.is_empty();
+        let wants = |name: &str| {
+            full || options
+                .fields
+                .iter()
+                .any(|field| field.eq_ignore_ascii_case(name))
+        };
+        let bounds = sample.geometry.bounds.map(|bounds| {
+            format!(
+                "x={}, y={}, width={}, height={}",
+                bounds.left,
+                bounds.top,
+                i64::from(bounds.right) - i64::from(bounds.left),
+                i64::from(bounds.bottom) - i64::from(bounds.top)
+            )
+        });
+        let core = [
+            ("Name", sample.element.name),
+            ("AutomationId", sample.element.automation_id),
+            ("ControlType", sample.element.control_type),
+            ("Bounds", bounds),
+            (
+                "Selected",
+                sample.geometry.selected.map(|value| value.to_string()),
+            ),
+            (
+                "Visible",
+                sample.geometry.visible.map(|value| value.to_string()),
+            ),
+        ];
+        let extra_fields: Vec<_> = options
+            .fields
+            .iter()
+            .map(String::as_str)
+            .filter(|field| {
+                !core
+                    .iter()
+                    .any(|(name, _)| field.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        let details = if full {
+            Some(automation.more_details(&sample.ui)?)
+        } else if !extra_fields.is_empty() {
+            Some(automation.selected_details(&sample.ui, &extra_fields)?)
+        } else {
+            None
+        };
+        let mut properties = Properties::new();
+        if let Some(details) = details {
+            for (name, value) in details.properties {
+                if !["BoundingRectangle", "SelectionItemPattern.IsSelected"]
+                    .iter()
+                    .any(|field| name.eq_ignore_ascii_case(field))
+                {
+                    properties.insert(name, value);
+                }
+            }
+            if full && !details.patterns.is_empty() {
+                properties.insert("Supported patterns".into(), details.patterns.join(", "));
+            }
+        }
+        properties.extend(
+            core.into_iter()
+                .filter(|(name, _)| wants(name))
+                .filter_map(|(name, value)| value.map(|value| (name.into(), value))),
+        );
+        Ok(properties)
+    }
+
+    fn track_watch(&mut self, automation: &Automation, now: Instant) -> bool {
+        self.watches.retain(|_, pin| pin.is_active());
+        let Some((&id, _)) = self
+            .watches
+            .iter()
+            .filter(|(_, pin)| pin.next <= now)
+            .min_by_key(|(_, pin)| pin.next)
+        else {
+            return false;
+        };
+        let mut pin = self.watches.remove(&id).unwrap();
+        let sample = self.watch_sample(automation, id, &pin.options).ok();
+        if pin.observe(id, sample) {
+            self.watches.insert(id, pin);
+        }
+        true
     }
 
     fn track_highlight(&mut self, automation: &Automation, now: Instant) -> bool {
@@ -1236,16 +1422,27 @@ impl Attached {
     ) -> Res<(UIElement, Element)> {
         let node = self.nodes.get(&id).ok_or("Unknown element ID.")?;
         let mut row = node.row.clone();
+        let cache = if foreground {
+            &automation.cache
+        } else {
+            &automation.tracking_cache
+        };
         let ui = node
             .ui
-            .build_updated_cache(&automation.cache)
+            .build_updated_cache(cache)
             .map_err(platform::ui_error)
             .and_then(|ui| {
                 platform::read_core(&ui, &mut row)?;
-                if !node.runtime.is_empty()
-                    && ui.get_runtime_id().map_err(platform::ui_error)? != node.runtime
-                {
-                    return Err("The element identity changed.".into());
+                if !node.runtime.is_empty() {
+                    let cached = platform::cached_runtime(&ui);
+                    let runtime = if cached.is_empty() {
+                        ui.get_runtime_id().map_err(platform::ui_error)?
+                    } else {
+                        cached
+                    };
+                    if runtime != node.runtime {
+                        return Err("The element identity changed.".into());
+                    }
                 }
                 let root = self.windows.get(&row.window).ok_or("The window closed.")?;
                 platform::check_window(self.session.target(), root.handle)?;

@@ -171,10 +171,7 @@ pub(crate) fn live_bounds(
     node: &UIElement,
     handle: isize,
 ) -> Result<windows::Win32::Foundation::RECT, String> {
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-    if node.is_offscreen().map_err(ui_error)?
-        || unsafe { IsIconic(hwnd(handle)).as_bool() || !IsWindowVisible(hwnd(handle)).as_bool() }
-    {
+    if node.is_offscreen().map_err(ui_error)? || !window_visible(handle) {
         return Err("The element is off-screen.".into());
     }
     node.get_bounding_rectangle()
@@ -182,10 +179,39 @@ pub(crate) fn live_bounds(
         .map_err(ui_error)
 }
 
+fn window_visible(handle: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    unsafe { !IsIconic(hwnd(handle)).as_bool() && IsWindowVisible(hwnd(handle)).as_bool() }
+}
+
+#[derive(Clone)]
+pub(crate) struct Geometry {
+    pub bounds: Option<windows::Win32::Foundation::RECT>,
+    pub visible: Option<bool>,
+    pub selected: Option<bool>,
+}
+
+pub(crate) fn cached_geometry(node: &UIElement, handle: isize) -> Geometry {
+    let flag = |property| match cached_value(node, property) {
+        Ok(Value::BOOL(value)) => Some(value),
+        _ => None,
+    };
+    Geometry {
+        bounds: node.get_cached_bounding_rectangle().ok().map(Into::into),
+        visible: if window_visible(handle) {
+            flag(UIA_IsOffscreenPropertyId).map(|value| !value)
+        } else {
+            Some(false)
+        },
+        selected: flag(UIA_SelectionItemIsSelectedPropertyId),
+    }
+}
+
 pub(crate) struct Automation {
     pub client: UIAutomation,
     pub walker: UITreeWalker,
     pub cache: UICacheRequest,
+    pub tracking_cache: UICacheRequest,
     details: details::DetailReader,
     events: UICacheRequest,
     _com: Com,
@@ -284,12 +310,22 @@ impl Automation {
         for property in INDEX_PROPERTIES {
             cache.add_property(*property).map_err(ui_error)?;
         }
+        let raw: &IUIAutomationCacheRequest = cache.as_ref();
+        let tracking = unsafe { raw.Clone() }.map_err(|error| error.to_string())?;
+        for id in [
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+        ] {
+            unsafe { tracking.AddProperty(id) }.map_err(|error| error.to_string())?;
+        }
         let events = events::event_cache(&client)?;
         let details = details::DetailReader::new();
         Ok(Self {
             client,
             walker,
             cache,
+            tracking_cache: tracking.into(),
             details,
             events,
             _com: com,
@@ -328,7 +364,11 @@ impl Automation {
     }
 
     pub fn more_details(&self, node: &UIElement) -> Result<Details, String> {
-        self.details.read(&self.client, node)
+        self.details.read(&self.client, node, None)
+    }
+
+    pub fn selected_details(&self, node: &UIElement, fields: &[&str]) -> Result<Details, String> {
+        self.details.read(&self.client, node, Some(fields))
     }
 }
 

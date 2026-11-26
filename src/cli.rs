@@ -2,7 +2,8 @@ use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{self, BufRead, IsTerminal};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -10,7 +11,8 @@ use std::thread;
 use std::time::Duration;
 use uiaui::{
     Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Request, Results, Scope,
-    SearchFilter, Session, Status, Target, Timing,
+    SearchFilter, Session, Status, Target, Timing, WatchInfo, WatchOptions, WatchStream,
+    WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -26,6 +28,8 @@ dump, d [selector]                Print the indexed tree or an element's subtree
 inspect, i <selector> [--details] Read live properties and supported patterns
 highlight, h <selector> [--hold]  Highlight matches for two seconds or track them
 unhighlight                      Clear the highlight
+watch [selector] [--fields names] [--interval ms]  Pin an element or list watches
+unwatch <id|all>                  Stop one or all watches
 refresh, r [selector]             Queue a refresh of the scope or a branch
 status, st                        Show coverage and freshness
 diagnostics, diag                 Show timings, events, and recent errors
@@ -49,6 +53,8 @@ enum Command<'a> {
     Inspect(Selector<'a>, bool),
     Highlight(Selector<'a>, bool),
     Unhighlight,
+    Watch(Option<(Selector<'a>, WatchOptions)>),
+    Unwatch(Option<ElementId>),
     Refresh(Option<Selector<'a>>),
     Status,
     Diagnostics,
@@ -67,10 +73,12 @@ struct Arguments<'a> {
     positional: Vec<&'a str>,
     filter: SearchFilter<'a>,
     special: bool,
+    fields: Option<&'a str>,
+    interval: Option<&'a str>,
     used_options: bool,
 }
 
-fn arguments<'a>(mut rest: &'a str, special: Option<&str>) -> Res<Arguments<'a>> {
+fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
     let mut args = Arguments::default();
     let mut options = true;
     while let Some((word, quoted)) = next_argument(&mut rest)? {
@@ -91,8 +99,13 @@ fn arguments<'a>(mut rest: &'a str, special: Option<&str>) -> Res<Arguments<'a>>
             "--aid" => &mut args.filter.aid,
             "--name" => &mut args.filter.name,
             "--type" => &mut args.filter.control_type,
+            "--fields" if mode == ArgumentMode::Watch => &mut args.fields,
+            "--interval" if mode == ArgumentMode::Watch => &mut args.interval,
             "--exact" => return Err("Duplicate option --exact.".into()),
-            option if Some(option) == special => {
+            option
+                if (option == "--hold" && mode == ArgumentMode::Highlight)
+                    || (option == "--details" && mode == ArgumentMode::Inspect) =>
+            {
                 if args.special {
                     return Err(format!("Duplicate option {option}."));
                 }
@@ -112,6 +125,14 @@ fn arguments<'a>(mut rest: &'a str, special: Option<&str>) -> Res<Arguments<'a>>
         *field = Some(value);
     }
     Ok(args)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentMode {
+    Default,
+    Highlight,
+    Inspect,
+    Watch,
 }
 
 fn next_argument<'a>(rest: &mut &'a str) -> Res<Option<(&'a str, bool)>> {
@@ -189,7 +210,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         ),
         "detach" if rest.is_empty() => Command::Detach,
         "search" => {
-            let args = arguments(rest, None)?;
+            let args = arguments(rest, ArgumentMode::Default)?;
             let query = if args.used_options {
                 Cow::Owned(args.positional.join(" "))
             } else if let [one] = args.positional.as_slice() {
@@ -203,24 +224,44 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
             Command::Search(query, args.filter)
         }
         "more" if rest.is_empty() => Command::More,
-        "children" => Command::Children(selector(&arguments(rest, None)?)?),
-        "dump" => Command::Dump(selector(&arguments(rest, None)?)?),
+        "children" => Command::Children(selector(&arguments(rest, ArgumentMode::Default)?)?),
+        "dump" => Command::Dump(selector(&arguments(rest, ArgumentMode::Default)?)?),
         "inspect" => {
-            let args = arguments(rest, Some("--details"))?;
+            let args = arguments(rest, ArgumentMode::Inspect)?;
             Command::Inspect(
                 selector(&args)?.ok_or("Inspect requires an element ID or filter.")?,
                 args.special,
             )
         }
         "highlight" => {
-            let args = arguments(rest, Some("--hold"))?;
+            let args = arguments(rest, ArgumentMode::Highlight)?;
             Command::Highlight(
                 selector(&args)?.ok_or("Highlight requires an element ID or filter.")?,
                 args.special,
             )
         }
         "unhighlight" if rest.is_empty() => Command::Unhighlight,
-        "refresh" => Command::Refresh(selector(&arguments(rest, None)?)?),
+        "watch" if rest.is_empty() => Command::Watch(None),
+        "watch" => {
+            let args = arguments(rest, ArgumentMode::Watch)?;
+            let element = selector(&args)?.ok_or("Watch requires an element ID or filter.")?;
+            let fields = args.fields.map_or_else(Vec::new, |fields| {
+                fields.split(',').map(str::to_owned).collect()
+            });
+            let interval = args
+                .interval
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map(Duration::from_millis)
+                        .map_err(|_| "Expected a watch interval in milliseconds.")
+                })
+                .transpose()?;
+            Command::Watch(Some((element, WatchOptions::new(fields, interval)?)))
+        }
+        "unwatch" if rest.eq_ignore_ascii_case("all") => Command::Unwatch(None),
+        "unwatch" => Command::Unwatch(Some(element_id(rest)?)),
+        "refresh" => Command::Refresh(selector(&arguments(rest, ArgumentMode::Default)?)?),
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
@@ -296,6 +337,7 @@ struct Shell {
 enum Outcome {
     Text(String),
     Live(Request),
+    Watch(Request, WatchStream),
     Quit,
 }
 
@@ -464,6 +506,17 @@ impl Shell {
                 self.backend.clear_highlight();
                 "Highlight cleared.".into()
             }
+            Command::Watch(None) => return self.backend.watches().map(Outcome::Live),
+            Command::Watch(Some((selector, options))) => {
+                let Some(ids) = self.select(Some(selector), false)? else {
+                    return Ok(self.selection_text());
+                };
+                return self
+                    .backend
+                    .watch(ids[0], options)
+                    .map(|(request, stream)| Outcome::Watch(request, stream));
+            }
+            Command::Unwatch(id) => return self.backend.unwatch(id).map(Outcome::Live),
             Command::Refresh(selector) => {
                 let Some(ids) = self.select(selector, false)? else {
                     return Ok(self.selection_text());
@@ -786,7 +839,52 @@ fn live_text(id: u64, response: LiveReply) -> String {
             }
             output
         }
+        LiveReply::Watching(info) => format!("#{id} Watching {}", watch_summary(&info)),
+        LiveReply::Watches(watches) if watches.is_empty() => format!("#{id} No active watches."),
+        LiveReply::Watches(watches) => {
+            let mut output = format!("#{id} Active watches");
+            for watch in watches {
+                let _ = write!(output, "\n  {}", watch_summary(&watch));
+            }
+            output
+        }
+        LiveReply::Unwatched(count) => format!(
+            "#{id} Stopped {count} {}.",
+            if count == 1 { "watch" } else { "watches" }
+        ),
     }
+}
+
+fn watch_summary(watch: &WatchInfo) -> String {
+    let fields = if watch.options.fields.is_empty() {
+        "all properties".into()
+    } else {
+        safe(&watch.options.fields.join(", "))
+    };
+    let state = if watch.available {
+        "available"
+    } else {
+        "unavailable"
+    };
+    format!(
+        "[#{}] · {fields} · {} ms · {state}",
+        watch.element,
+        watch.options.interval.as_millis()
+    )
+}
+
+fn watch_text(update: WatchUpdate) -> String {
+    let mut output = format!("Watch [#{}]", update.element);
+    for change in update.changes {
+        let _ = write!(
+            output,
+            "\n  {}  {} → {}",
+            safe(&change.field),
+            property(change.previous.as_deref()),
+            property(change.current.as_deref())
+        );
+    }
+    output
 }
 
 fn live_output(id: u64, response: Res<LiveReply>, path: Option<&Path>) -> Res<Option<String>> {
@@ -803,10 +901,17 @@ fn live_output(id: u64, response: Res<LiveReply>, path: Option<&Path>) -> Res<Op
 struct PendingReply {
     request: Request,
     path: Option<PathBuf>,
+    watch: Option<WatchStream>,
+}
+
+struct ActiveWatch {
+    session: u64,
+    stream: WatchStream,
+    log: Option<PathBuf>,
 }
 
 fn reporter(
-    mut printer: impl ExternalPrinter + Send + 'static,
+    mut print: impl FnMut(String) + Send + 'static,
     current: Arc<AtomicU64>,
 ) -> Res<mpsc::Sender<PendingReply>> {
     let (sender, receiver) = mpsc::channel::<PendingReply>();
@@ -814,41 +919,111 @@ fn reporter(
         .name("uia-cli-replies".into())
         .spawn(move || {
             let mut pending = Vec::new();
+            let mut watches: Vec<ActiveWatch> = Vec::new();
             loop {
                 match receiver.recv_timeout(Duration::from_millis(25)) {
                     Ok(request) => pending.push(request),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                pending.retain(|PendingReply { request, path }| {
-                    if request.session != current.load(Ordering::Acquire) {
+                pending.retain_mut(
+                    |PendingReply {
+                         request,
+                         path,
+                         watch,
+                     }| {
+                        if request.session != current.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let reply = match request.reply.try_recv() {
+                            Ok(reply) => reply,
+                            Err(mpsc::TryRecvError::Empty) => return true,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                Err("The UIA worker has stopped.".into())
+                            }
+                        };
+                        if request.session == current.load(Ordering::Acquire) {
+                            if let Some(stream) = watch.take()
+                                && matches!(&reply, Ok(LiveReply::Watching(_)))
+                            {
+                                if stream.is_active() {
+                                    let log =
+                                        path.take().and_then(|path| match File::create(&path) {
+                                            Ok(_) => Some(path),
+                                            Err(error) => {
+                                                print(safe(&format!(
+                                                    "Could not open watch log {:?}: {error}",
+                                                    path.display()
+                                                )));
+                                                None
+                                            }
+                                        });
+                                    if let Ok(info) = reply {
+                                        print(live_text(request.id, info));
+                                    }
+                                    watches.push(ActiveWatch {
+                                        session: request.session,
+                                        stream,
+                                        log,
+                                    });
+                                }
+                                return false;
+                            }
+                            let output = match live_output(request.id, reply, path.as_deref()) {
+                                Ok(text) => text.or_else(|| {
+                                    path.as_ref().map(|path| {
+                                        format!(
+                                            "#{} Saved to {}.",
+                                            request.id,
+                                            safe(&path.display().to_string())
+                                        )
+                                    })
+                                }),
+                                Err(error) => Some(safe(&error)),
+                            };
+                            if let Some(output) = output {
+                                print(output);
+                            }
+                        }
+                        false
+                    },
+                );
+                watches.retain_mut(|watch| {
+                    if watch.session != current.load(Ordering::Acquire) || !watch.stream.is_active()
+                    {
                         return false;
                     }
-                    let reply = match request.reply.try_recv() {
-                        Ok(reply) => reply,
-                        Err(mpsc::TryRecvError::Empty) => return true,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            Err("The UIA worker has stopped.".into())
-                        }
-                    };
-                    if request.session == current.load(Ordering::Acquire) {
-                        let output = match live_output(request.id, reply, path.as_deref()) {
-                            Ok(text) => text.or_else(|| {
-                                path.as_ref().map(|path| {
-                                    format!(
-                                        "#{} Saved to {}.",
-                                        request.id,
-                                        safe(&path.display().to_string())
-                                    )
-                                })
-                            }),
-                            Err(error) => Some(safe(&error)),
+                    for _ in 0..16 {
+                        let update = match watch.stream.updates.try_recv() {
+                            Ok(update) => update,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return false,
                         };
-                        if let Some(output) = output {
-                            let _ = printer.print(format!("{output}\n"));
+                        if watch.session != current.load(Ordering::Acquire)
+                            || !watch.stream.is_active()
+                        {
+                            return false;
                         }
+                        let output = watch_text(update);
+                        if let Some(path) = &watch.log {
+                            match OpenOptions::new()
+                                .append(true)
+                                .open(path)
+                                .and_then(|mut file| writeln!(file, "{output}"))
+                            {
+                                Ok(()) => continue,
+                                Err(error) => {
+                                    print(safe(&format!(
+                                        "Could not write watch log {:?}: {error}",
+                                        path.display()
+                                    )));
+                                    watch.log = None;
+                                }
+                            }
+                        }
+                        print(output);
                     }
-                    false
+                    true
                 });
             }
         })
@@ -859,7 +1034,8 @@ fn reporter(
 fn handle_line(
     shell: &mut Shell,
     line: &str,
-    reporter: Option<&mpsc::Sender<PendingReply>>,
+    reporter: &mpsc::Sender<PendingReply>,
+    interactive: bool,
 ) -> bool {
     let (command, path) = match split_redirection(line) {
         Ok(parts) => parts,
@@ -887,12 +1063,13 @@ fn handle_line(
         }
         Ok(Some(Outcome::Live(request))) => {
             let id = request.id;
-            if let Some(reporter) = reporter {
+            if interactive {
                 println!("#{id} Pending…");
                 if reporter
                     .send(PendingReply {
                         request,
                         path: path.map(Path::to_path_buf),
+                        watch: None,
                     })
                     .is_err()
                 {
@@ -915,6 +1092,21 @@ fn handle_line(
                     Err(error) if path.is_none() => println!("{}", safe(&error)),
                     Err(error) => eprintln!("{}", safe(&error)),
                 }
+            }
+        }
+        Ok(Some(Outcome::Watch(request, stream))) => {
+            if interactive {
+                println!("#{} Pending…", request.id);
+            }
+            if reporter
+                .send(PendingReply {
+                    request,
+                    path: path.map(Path::to_path_buf),
+                    watch: Some(stream),
+                })
+                .is_err()
+            {
+                eprintln!("The reply reporter stopped.");
             }
         }
         Ok(None) => {}
@@ -954,18 +1146,29 @@ pub fn run() -> Res<()> {
         current: Arc::new(AtomicU64::new(0)),
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let reporter = reporter(|output| println!("{output}"), Arc::clone(&shell.current))?;
         for line in io::stdin().lock().lines() {
-            if !handle_line(&mut shell, &line.map_err(|e| e.to_string())?, None) {
+            if !handle_line(
+                &mut shell,
+                &line.map_err(|e| e.to_string())?,
+                &reporter,
+                false,
+            ) {
                 break;
             }
         }
         return Ok(());
     }
     let mut editor = DefaultEditor::new().map_err(|error| error.to_string())?;
-    let printer = editor
+    let mut printer = editor
         .create_external_printer()
         .map_err(|error| error.to_string())?;
-    let reporter = reporter(printer, Arc::clone(&shell.current))?;
+    let reporter = reporter(
+        move |output| {
+            let _ = printer.print(format!("{output}\n"));
+        },
+        Arc::clone(&shell.current),
+    )?;
     println!("UIA Inspector · Type help for commands.");
     loop {
         match editor.readline("uiaui> ") {
@@ -973,7 +1176,7 @@ pub fn run() -> Res<()> {
                 editor
                     .add_history_entry(line.as_str())
                     .map_err(|error| error.to_string())?;
-                if !handle_line(&mut shell, &line, Some(&reporter)) {
+                if !handle_line(&mut shell, &line, &reporter, true) {
                     break;
                 }
             }
@@ -1102,6 +1305,37 @@ mod tests {
         );
         assert_eq!(parse("unhighlight"), Ok(Some(Command::Unhighlight)));
         assert!(parse("inspect 17 --hold").is_err());
+    }
+
+    #[test]
+    fn parses_watch_fields_intervals_and_stops() {
+        assert_eq!(parse("watch"), Ok(Some(Command::Watch(None))));
+        let (command, path) = split_redirection(r#"watch --aid Save --exact --fields "bounds, selected" --interval 250 > "changes log.txt""#).unwrap();
+        assert_eq!(path, Some(Path::new("changes log.txt")));
+        assert_eq!(
+            parse(command),
+            Ok(Some(Command::Watch(Some((
+                Selector::Filter(SearchFilter {
+                    aid: Some("Save"),
+                    exact: true,
+                    ..SearchFilter::default()
+                }),
+                WatchOptions {
+                    fields: vec!["Bounds".into(), "Selected".into()],
+                    interval: Duration::from_millis(250)
+                },
+            )))))
+        );
+        assert_eq!(parse("unwatch all"), Ok(Some(Command::Unwatch(None))));
+        assert_eq!(parse("unwatch 17"), Ok(Some(Command::Unwatch(Some(17)))));
+        for invalid in [
+            "watch --fields bounds",
+            "watch 17 --interval 10",
+            "watch 17 --fields bounds,",
+            "unwatch",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

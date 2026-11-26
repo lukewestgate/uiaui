@@ -32,32 +32,80 @@ impl DetailReader {
         }
     }
 
-    pub fn read(&self, client: &UIAutomation, element: &UIElement) -> Result<Details, String> {
+    pub fn read(
+        &self,
+        client: &UIAutomation,
+        element: &UIElement,
+        fields: Option<&[&str]>,
+    ) -> Result<Details, String> {
         if self.standard.get().is_none() {
             let _ = self.standard.set(PropertyCache::standard(client)?);
         }
         let standard = self.standard.get().unwrap();
-        let client: &IUIAutomation = client.as_ref();
-        let custom = custom_properties(client, element);
-        let mut custom_cached = Vec::new();
-        let request = if custom.is_empty() {
+        let raw_client: &IUIAutomation = client.as_ref();
+        let wants = |property: &Property| {
+            fields.is_none_or(|names| {
+                names
+                    .iter()
+                    .any(|name| property.name.eq_ignore_ascii_case(name))
+            })
+        };
+        let need_custom = fields.is_none_or(|names| {
+            names.iter().any(|name| {
+                !standard
+                    .properties
+                    .iter()
+                    .any(|property| property.name.eq_ignore_ascii_case(name))
+            })
+        });
+        let custom = if need_custom {
+            custom_properties(raw_client, element)
+        } else {
+            Vec::new()
+        };
+        let custom: Vec<_> = custom
+            .into_iter()
+            .map(|id| Property::new(raw_client, id))
+            .filter(wants)
+            .collect();
+        let mut properties_to_read: Vec<_> = standard
+            .properties
+            .iter()
+            .filter(|property| wants(property))
+            .collect();
+        let request = if fields.is_some() {
+            let request = client.create_cache_request().map_err(ui_error)?;
+            request
+                .set_tree_filter(client.create_true_condition().map_err(ui_error)?)
+                .map_err(ui_error)?;
+            let raw: &IUIAutomationCacheRequest = request.as_ref();
+            properties_to_read.extend(&custom);
+            properties_to_read.retain(|property| unsafe { raw.AddProperty(property.id) }.is_ok());
+            request
+        } else if custom.is_empty() {
             standard.request.clone()
         } else {
             let raw: &IUIAutomationCacheRequest = standard.request.as_ref();
             let copy = unsafe { raw.Clone() }.map_err(|error| error.to_string())?;
-            for id in custom {
-                if unsafe { copy.AddProperty(id) }.is_ok() {
-                    custom_cached.push(Property::new(client, id));
-                }
-            }
+            properties_to_read.extend(
+                custom
+                    .iter()
+                    .filter(|property| unsafe { copy.AddProperty(property.id) }.is_ok()),
+            );
             UICacheRequest::from(copy)
         };
+        if properties_to_read.is_empty() {
+            return Ok(Details {
+                properties: Vec::new(),
+                patterns: Vec::new(),
+            });
+        }
         let cached = element.build_updated_cache(&request).map_err(ui_error)?;
         let reserved =
-            unsafe { client.ReservedNotSupportedValue() }.map_err(|error| error.to_string())?;
+            unsafe { raw_client.ReservedNotSupportedValue() }.map_err(|error| error.to_string())?;
         let mut properties = Vec::new();
         let mut patterns = Vec::new();
-        for property in standard.properties.iter().chain(&custom_cached) {
+        for property in properties_to_read {
             let id = property.id;
             if [
                 UIA_NamePropertyId,
@@ -69,7 +117,9 @@ impl DetailReader {
                 continue;
             }
             let value = cached_value(&cached, id);
-            if let Some((name, _)) = PATTERNS.iter().find(|(_, pattern)| *pattern == id) {
+            if fields.is_none()
+                && let Some((name, _)) = PATTERNS.iter().find(|(_, pattern)| *pattern == id)
+            {
                 if matches!(value, Ok(Value::BOOL(true))) {
                     patterns.push((*name).to_owned());
                 }

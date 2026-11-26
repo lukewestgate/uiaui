@@ -9,6 +9,8 @@ mod backend;
 mod diagnostics;
 #[cfg(windows)]
 mod platform;
+#[cfg(windows)]
+mod tracking;
 
 #[cfg(windows)]
 pub use backend::{
@@ -18,3 +20,5 @@ pub use backend::{
 pub use diagnostics::{Diagnostics, Timing};
 #[cfg(windows)]
 pub use platform::{Scope, Target};
+#[cfg(windows)]
+pub use tracking::{PropertyChange, WatchInfo, WatchOptions, WatchStream, WatchUpdate};

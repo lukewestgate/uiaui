@@ -64,6 +64,23 @@ Search and `more` save one page per command. Use `dump` for the entire indexed t
 
 Indexed rows show a compact `aid=` label for AutomationId. The plain-text tree uses two spaces per level, so VS Code can fold each branch when you open a dump such as `tree.txt`.
 
+### Watch property changes
+
+`watch 17` pins an element and compares its readable UIA properties about once a second. It prints only changed fields with their old and new values. Watch by element ID or by a selector that matches one element. A watch keeps the original element identity even if the target creates a similar control.
+
+```text
+watch 17
+watch 23 --fields bounds,selected
+watch --aid Item42 --exact --fields selected,visible --interval 250 > changes.txt
+watch
+unwatch 23
+unwatch all
+```
+
+With `--fields`, the default interval is 500 ms. Use `--interval` in milliseconds, with a minimum of 100. Field names are case-insensitive and accept `bounds`, `selected`, `visible`, or UIA property names such as `IsEnabled`. Running `watch` again on an element replaces its settings and starts a new baseline.
+
+Redirecting a watch replaces the log when the watch starts and appends changes until the watch ends. Keep the CLI input stream open for ongoing updates when driving it with redirected stdin.
+
 ## Coverage and freshness
 
 Search covers the exposed raw UI Automation tree of the selected target. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.
