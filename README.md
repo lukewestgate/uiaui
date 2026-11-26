@@ -45,6 +45,8 @@ inspect 17 --details > element.txt
 
 Search and `more` save one page per command. Use `dump` for the entire indexed tree.
 
+Indexed rows show a compact `aid=` label for AutomationId. The plain-text tree uses two spaces per level, so VS Code can fold each branch when you open a dump such as `tree.txt`.
+
 ## Coverage and freshness
 
 Search covers the exposed raw UI Automation tree of the selected target. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.

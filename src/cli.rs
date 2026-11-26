@@ -13,6 +13,7 @@ use uiaui::{
 };
 
 const PAGE_SIZE: usize = 20;
+const TREE_INDENT: &str = "  ";
 const HELP: &str = "\
 targets                  List processes and their windows
 attach <number>          Attach to a target from the latest list
@@ -300,16 +301,16 @@ impl Shell {
             }
             View::Children(None) => "Indexed roots\n\n".into(),
         };
-        for (index, (row, _)) in (page.offset..end).zip(&page.rows.rows[page.offset..end]) {
+        for (row, _) in &page.rows.rows[page.offset..end] {
             if matches!(page.view, View::Children(Some(_))) {
-                output.push_str(branch_marker(index + 1 == page.rows.total));
+                output.push_str(TREE_INDENT);
             }
             write_element(&mut output, row, page_state(session, row));
             output.push('\n');
             if matches!(page.view, View::Search)
                 && let Some(parent) = row.parent
             {
-                let _ = write!(output, "    in [#{parent}]");
+                let _ = write!(output, "{TREE_INDENT}in [#{parent}]");
                 if let Some(name) = session
                     .element(parent)
                     .and_then(|parent| parent.name.clone())
@@ -318,7 +319,7 @@ impl Shell {
                     let _ = write!(output, " {:?}", safe(&name));
                 }
                 if parent != row.window {
-                    let _ = write!(output, " · window [#{}]", row.window);
+                    let _ = write!(output, " · win [#{}]", row.window);
                 }
                 output.push('\n');
             }
@@ -381,15 +382,19 @@ fn write_element(output: &mut String, row: &Element, state: Option<&str>) {
         let _ = write!(output, " {:?}", safe(name));
     }
     if let Some(id) = row.automation_id.as_deref().filter(|id| !id.is_empty()) {
-        let _ = write!(output, "  AutomationId={:?}", safe(id));
+        let id = safe(id);
+        if id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+        {
+            let _ = write!(output, "  aid={id}");
+        } else {
+            let _ = write!(output, "  aid={id:?}");
+        }
     }
     if let Some(state) = state {
         let _ = write!(output, "  [{state}]");
     }
-}
-
-fn branch_marker(last: bool) -> &'static str {
-    if last { "└── " } else { "├── " }
 }
 
 fn render_tree(
@@ -406,22 +411,12 @@ fn render_tree(
         Some(id) => vec![*by_id.get(&id).ok_or("Unknown element ID.")?],
         None => children.remove(&None).unwrap_or_default(),
     };
-    let mut stack: Vec<_> = roots
-        .into_iter()
-        .rev()
-        .map(|entry| (entry, 0, true))
-        .collect();
-    let mut continuation = Vec::new();
+    let mut stack: Vec<_> = roots.into_iter().rev().map(|entry| (entry, 0)).collect();
     let mut output = String::new();
     let mut count = 0;
-    while let Some(((row, freshness), depth, last)) = stack.pop() {
-        if depth > 0 {
-            continuation.truncate(depth - 1);
-            for has_sibling in &continuation {
-                output.push_str(if *has_sibling { "│   " } else { "    " });
-            }
-            output.push_str(branch_marker(last));
-            continuation.push(!last);
+    while let Some(((row, freshness), depth)) = stack.pop() {
+        for _ in 0..depth {
+            output.push_str(TREE_INDENT);
         }
         write_element(
             &mut output,
@@ -431,14 +426,7 @@ fn render_tree(
         output.push('\n');
         count += 1;
         if let Some(branch) = children.remove(&Some(row.id)) {
-            let len = branch.len();
-            stack.extend(
-                branch
-                    .into_iter()
-                    .enumerate()
-                    .rev()
-                    .map(|(i, entry)| (entry, depth + 1, i + 1 == len)),
-            );
+            stack.extend(branch.into_iter().rev().map(|entry| (entry, depth + 1)));
         }
     }
     if count > 0 {
@@ -826,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn dump_draws_sibling_continuations_and_limits_subtree_output() {
+    fn dump_indents_folding_levels_and_limits_subtree_output() {
         let row = |id, parent, name: &str, automation_id: Option<&str>, state| {
             (
                 Arc::new(Element {
@@ -847,7 +835,7 @@ mod tests {
             row(2, Some(1), "First", None, Freshness::Indexed),
             row(3, Some(1), "Last", None, Freshness::Indexed),
             row(4, Some(2), "Leaf\nname", Some("leaf"), Freshness::Stale),
-            row(5, Some(3), "Other", None, Freshness::Indexed),
+            row(5, Some(3), "Other", Some("other leaf"), Freshness::Indexed),
             row(6, None, "Another window", None, Freshness::Indexed),
         ];
         let (full, count) = render_tree(&snapshot, None).unwrap();
@@ -856,10 +844,10 @@ mod tests {
             full.lines().collect::<Vec<_>>(),
             [
                 "[#1] Element \"Window\"",
-                "├── [#2] Element \"First\"",
-                "│   └── [#4] Element \"Leaf name\"  AutomationId=\"leaf\"  [stale]",
-                "└── [#3] Element \"Last\"",
-                "    └── [#5] Element \"Other\"",
+                "  [#2] Element \"First\"",
+                "    [#4] Element \"Leaf name\"  aid=leaf  [stale]",
+                "  [#3] Element \"Last\"",
+                "    [#5] Element \"Other\"  aid=\"other leaf\"",
                 "[#6] Element \"Another window\"",
                 "",
             ]
@@ -868,7 +856,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(
             subtree,
-            "[#2] Element \"First\"\n└── [#4] Element \"Leaf name\"  AutomationId=\"leaf\"  [stale]\n\n"
+            "[#2] Element \"First\"\n  [#4] Element \"Leaf name\"  aid=leaf  [stale]\n\n"
         );
         assert!(render_tree(&snapshot, Some(42)).is_err());
     }
