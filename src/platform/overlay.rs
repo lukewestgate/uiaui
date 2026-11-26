@@ -1,5 +1,5 @@
 use crate::ElementId;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -28,6 +28,7 @@ pub(crate) struct Overlay {
 struct Draw {
     bounds: Vec<(ElementId, RECT)>,
     generation: u64,
+    lifetime: Option<Duration>,
     reply: mpsc::Sender<Result<HashSet<ElementId>, String>>,
 }
 
@@ -66,12 +67,14 @@ impl Overlay {
         &self,
         bounds: Vec<(ElementId, RECT)>,
         generation: u64,
+        lifetime: Option<Duration>,
     ) -> Result<HashSet<ElementId>, String> {
         let (reply, result) = mpsc::channel();
         self.sender
             .send(Draw {
                 bounds,
                 generation,
+                lifetime,
                 reply,
             })
             .map_err(|_| "The highlight renderer has stopped.")?;
@@ -86,11 +89,13 @@ impl Overlay {
 
 fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
     let renderer = Renderer::new();
-    let mut windows = Vec::new();
-    let mut active = None;
+    let mut windows = BTreeMap::<isize, Window>::new();
+    let mut active: Option<Frame> = None;
+    let mut next_layout_check = Instant::now();
     loop {
-        if active.is_some_and(|(id, until)| {
-            id != generation.load(Ordering::Relaxed) || Instant::now() >= until
+        if active.as_ref().is_some_and(|frame| {
+            frame.generation != generation.load(Ordering::Relaxed)
+                || frame.expires.is_some_and(|until| Instant::now() >= until)
         }) {
             windows.clear();
             active = None;
@@ -110,28 +115,65 @@ fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
                         .send(Err("The highlight request was superseded.".into()));
                     continue;
                 }
-                windows.clear();
-                let reply = match &renderer {
-                    Ok(renderer) => renderer.draw(&draw.bounds).map(|(drawn, shown)| {
-                        windows = drawn;
-                        active = Some((draw.generation, Instant::now() + VISIBLE_FOR));
-                        shown
-                    }),
-                    Err(error) => Err(error.clone()),
-                };
+                let reply = renderer
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|renderer| {
+                        let monitors = monitors()?;
+                        let shown = renderer.draw(&draw.bounds, &monitors, &mut windows)?;
+                        active = Some(Frame {
+                            generation: draw.generation,
+                            expires: draw.lifetime.map(|duration| Instant::now() + duration),
+                            bounds: draw.bounds,
+                            monitors,
+                        });
+                        Ok(shown)
+                    });
+                if reply.is_err() {
+                    windows.clear();
+                    active = None;
+                }
                 let _ = draw.reply.send(reply);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= next_layout_check {
+                    next_layout_check = Instant::now() + Duration::from_millis(250);
+                    if let (Ok(renderer), Some(frame)) = (&renderer, active.as_mut())
+                        && frame.expires.is_none()
+                        && let Ok(layout) = monitors()
+                        && (layout != frame.monitors || windows.values().any(Window::dpi_changed))
+                    {
+                        if renderer.draw(&frame.bounds, &layout, &mut windows).is_err() {
+                            windows.clear();
+                        } else {
+                            frame.monitors = layout;
+                        }
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+struct Frame {
+    generation: u64,
+    expires: Option<Instant>,
+    bounds: Vec<(ElementId, RECT)>,
+    monitors: Vec<(isize, RECT)>,
 }
 
 struct Renderer {
     instance: HINSTANCE,
     class: Vec<u16>,
 }
-struct Window(HWND);
+struct Window(HWND, u32);
+
+impl Window {
+    fn dpi_changed(&self) -> bool {
+        unsafe { GetDpiForWindow(self.0) }.max(96) != self.1
+    }
+}
 
 unsafe extern "system" fn paint_window(
     hwnd: HWND,
@@ -208,33 +250,12 @@ impl Renderer {
     fn draw(
         &self,
         bounds: &[(ElementId, RECT)],
-    ) -> Result<(Vec<Window>, HashSet<ElementId>), String> {
-        unsafe extern "system" fn monitor(
-            _: HMONITOR,
-            _: HDC,
-            rect: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let monitors = unsafe { &mut *(data.0 as *mut Vec<RECT>) };
-            monitors.push(unsafe { *rect });
-            BOOL(1)
-        }
-        let mut monitors = Vec::<RECT>::new();
-        if !unsafe {
-            EnumDisplayMonitors(
-                None,
-                None,
-                Some(monitor),
-                LPARAM(&mut monitors as *mut Vec<RECT> as isize),
-            )
-        }
-        .as_bool()
-        {
-            return Err("Unable to enumerate monitors for the highlight.".into());
-        }
-        let mut windows = Vec::new();
+        monitors: &[(isize, RECT)],
+        windows: &mut BTreeMap<isize, Window>,
+    ) -> Result<HashSet<ElementId>, String> {
+        let mut previous = std::mem::take(windows);
         let mut shown = HashSet::new();
-        for monitor in monitors {
+        for &(monitor_id, monitor) in monitors {
             let visible = bounds
                 .iter()
                 .filter_map(|(_, bounds)| intersection(*bounds, monitor))
@@ -247,42 +268,63 @@ impl Renderer {
             let Some(visible) = visible else {
                 continue;
             };
-            if let Some(window) = self.draw_on_monitor(bounds, visible, &mut shown)? {
-                windows.push(window);
+            if let Some(window) =
+                self.draw_on_monitor(bounds, visible, previous.remove(&monitor_id), &mut shown)?
+            {
+                windows.insert(monitor_id, window);
             }
         }
-        Ok((windows, shown))
+        Ok(shown)
     }
 
     fn draw_on_monitor(
         &self,
         bounds: &[(ElementId, RECT)],
         visible: RECT,
+        existing: Option<Window>,
         shown: &mut HashSet<ElementId>,
     ) -> Result<Option<Window>, String> {
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST,
-                PCWSTR(self.class.as_ptr()),
-                w!(""),
-                WS_POPUP,
-                visible.left,
-                visible.top,
-                visible.right - visible.left,
-                visible.bottom - visible.top,
-                None,
-                None,
-                Some(self.instance),
-                None,
-            )
-        }
-        .map_err(|e| format!("Creating highlight window: {e}"))?;
-        let window = Window(hwnd);
+        let mut window = if let Some(window) = existing {
+            unsafe {
+                SetWindowPos(
+                    window.0,
+                    None,
+                    visible.left,
+                    visible.top,
+                    visible.right - visible.left,
+                    visible.bottom - visible.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            }
+            .map_err(|e| format!("Moving highlight: {e}"))?;
+            window
+        } else {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_TOPMOST,
+                    PCWSTR(self.class.as_ptr()),
+                    w!(""),
+                    WS_POPUP,
+                    visible.left,
+                    visible.top,
+                    visible.right - visible.left,
+                    visible.bottom - visible.top,
+                    None,
+                    None,
+                    Some(self.instance),
+                    None,
+                )
+            }
+            .map_err(|e| format!("Creating highlight window: {e}"))?;
+            Window(hwnd, 96)
+        };
+        let hwnd = window.0;
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        window.1 = dpi;
         let thickness = ((3 * dpi + 48) / 96) as i32;
         let region = Region::new(RECT::default())?;
         let mut has_border = false;
@@ -309,7 +351,7 @@ impl Renderer {
             return Ok(None);
         }
         unsafe {
-            if SetWindowRgn(hwnd, Some(region.0), false) == 0 {
+            if SetWindowRgn(hwnd, Some(region.0), true) == 0 {
                 return Err("Unable to apply the highlight region.".into());
             }
             // Win32 owns the region after SetWindowRgn succeeds.
@@ -329,6 +371,34 @@ impl Renderer {
         }
         Ok(Some(window))
     }
+}
+
+fn monitors() -> Result<Vec<(isize, RECT)>, String> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<(isize, RECT)>) };
+        monitors.push((monitor.0 as isize, unsafe { *rect }));
+        BOOL(1)
+    }
+    let mut monitors = Vec::<(isize, RECT)>::new();
+    if !unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        )
+    }
+    .as_bool()
+    {
+        return Err("Unable to enumerate monitors for the highlight.".into());
+    }
+    monitors.sort_by_key(|(id, _)| *id);
+    Ok(monitors)
 }
 
 impl Drop for Renderer {

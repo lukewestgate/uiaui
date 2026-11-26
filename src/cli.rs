@@ -24,7 +24,8 @@ more, m                           Show the next page of results
 children, c [selector]            Show indexed roots or an element's children
 dump, d [selector]                Print the indexed tree or an element's subtree
 inspect, i <selector> [--details] Read live properties and supported patterns
-highlight, h <selector>           Highlight all matching elements for two seconds
+highlight, h <selector> [--hold]  Highlight matches for two seconds or track them
+unhighlight                      Clear the highlight
 refresh, r [selector]             Queue a refresh of the scope or a branch
 status, st                        Show coverage and freshness
 diagnostics, diag                 Show timings, events, and recent errors
@@ -46,7 +47,8 @@ enum Command<'a> {
     Children(Option<Selector<'a>>),
     Dump(Option<Selector<'a>>),
     Inspect(Selector<'a>, bool),
-    Highlight(Selector<'a>),
+    Highlight(Selector<'a>, bool),
+    Unhighlight,
     Refresh(Option<Selector<'a>>),
     Status,
     Diagnostics,
@@ -64,11 +66,11 @@ enum Selector<'a> {
 struct Arguments<'a> {
     positional: Vec<&'a str>,
     filter: SearchFilter<'a>,
-    details: bool,
+    special: bool,
     used_options: bool,
 }
 
-fn arguments(mut rest: &str, allow_details: bool) -> Res<Arguments<'_>> {
+fn arguments<'a>(mut rest: &'a str, special: Option<&str>) -> Res<Arguments<'a>> {
     let mut args = Arguments::default();
     let mut options = true;
     while let Some((word, quoted)) = next_argument(&mut rest)? {
@@ -86,15 +88,17 @@ fn arguments(mut rest: &str, allow_details: bool) -> Res<Arguments<'_>> {
                 args.filter.exact = true;
                 continue;
             }
-            "--details" if allow_details && !args.details => {
-                args.details = true;
-                continue;
-            }
             "--aid" => &mut args.filter.aid,
             "--name" => &mut args.filter.name,
             "--type" => &mut args.filter.control_type,
             "--exact" => return Err("Duplicate option --exact.".into()),
-            "--details" if allow_details => return Err("Duplicate option --details.".into()),
+            option if Some(option) == special => {
+                if args.special {
+                    return Err(format!("Duplicate option {option}."));
+                }
+                args.special = true;
+                continue;
+            }
             _ => return Err(format!("Unknown option {word}.")),
         };
         if field.is_some() {
@@ -185,7 +189,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         ),
         "detach" if rest.is_empty() => Command::Detach,
         "search" => {
-            let args = arguments(rest, false)?;
+            let args = arguments(rest, None)?;
             let query = if args.used_options {
                 Cow::Owned(args.positional.join(" "))
             } else if let [one] = args.positional.as_slice() {
@@ -199,20 +203,24 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
             Command::Search(query, args.filter)
         }
         "more" if rest.is_empty() => Command::More,
-        "children" => Command::Children(selector(&arguments(rest, false)?)?),
-        "dump" => Command::Dump(selector(&arguments(rest, false)?)?),
+        "children" => Command::Children(selector(&arguments(rest, None)?)?),
+        "dump" => Command::Dump(selector(&arguments(rest, None)?)?),
         "inspect" => {
-            let args = arguments(rest, true)?;
+            let args = arguments(rest, Some("--details"))?;
             Command::Inspect(
                 selector(&args)?.ok_or("Inspect requires an element ID or filter.")?,
-                args.details,
+                args.special,
             )
         }
-        "highlight" => Command::Highlight(
-            selector(&arguments(rest, false)?)?
-                .ok_or("Highlight requires an element ID or filter.")?,
-        ),
-        "refresh" => Command::Refresh(selector(&arguments(rest, false)?)?),
+        "highlight" => {
+            let args = arguments(rest, Some("--hold"))?;
+            Command::Highlight(
+                selector(&args)?.ok_or("Highlight requires an element ID or filter.")?,
+                args.special,
+            )
+        }
+        "unhighlight" if rest.is_empty() => Command::Unhighlight,
+        "refresh" => Command::Refresh(selector(&arguments(rest, None)?)?),
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
@@ -441,11 +449,20 @@ impl Shell {
                 };
                 return self.backend.inspect(ids[0], details).map(Outcome::Live);
             }
-            Command::Highlight(selector) => {
+            Command::Highlight(selector, hold) => {
                 let Some(ids) = self.select(Some(selector), true)? else {
                     return Ok(self.selection_text());
                 };
-                return self.backend.highlight_many(ids).map(Outcome::Live);
+                let request = if hold {
+                    self.backend.hold_highlight(ids)
+                } else {
+                    self.backend.highlight_many(ids)
+                };
+                return request.map(Outcome::Live);
+            }
+            Command::Unhighlight => {
+                self.backend.clear_highlight();
+                "Highlight cleared.".into()
             }
             Command::Refresh(selector) => {
                 let Some(ids) = self.select(selector, false)? else {
@@ -746,13 +763,21 @@ fn live_text(id: u64, response: LiveReply) -> String {
         LiveReply::RefreshQueued => format!("#{id} Refresh queued."),
         LiveReply::Highlighted(highlights) => {
             let seconds = highlights.visible_for.as_secs();
-            if highlights.shown.len() == 1 && highlights.skipped.is_empty() {
+            if !highlights.held && highlights.shown.len() == 1 && highlights.skipped.is_empty() {
                 return format!("#{id} Highlighted for {seconds} seconds.");
             }
-            let mut output = format!(
-                "#{id} Highlighted {} elements for {seconds} seconds.",
-                highlights.shown.len()
-            );
+            let mut output = if highlights.held {
+                format!(
+                    "#{id} Holding highlight. {} visible of {} pinned.",
+                    highlights.shown.len(),
+                    highlights.shown.len() + highlights.skipped.len()
+                )
+            } else {
+                format!(
+                    "#{id} Highlighted {} elements for {seconds} seconds.",
+                    highlights.shown.len()
+                )
+            };
             if !highlights.skipped.is_empty() {
                 let _ = write!(output, "\nSkipped {}", highlights.skipped.len());
             }
@@ -1035,7 +1060,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             parse(command),
-            Ok(Some(Command::Highlight(Selector::Filter(filter))))
+            Ok(Some(Command::Highlight(Selector::Filter(filter), false)))
         );
         assert_eq!(path, Some(Path::new("report.txt")));
         assert_eq!(
@@ -1063,6 +1088,20 @@ mod tests {
         assert!(can_select(1, false));
         assert!(!can_select(2, false));
         assert!(can_select(2, true));
+    }
+
+    #[test]
+    fn parses_hold_and_explicit_clear() {
+        assert_eq!(
+            parse("h 17 --hold"),
+            Ok(Some(Command::Highlight(Selector::Id(17), true)))
+        );
+        assert_eq!(
+            parse("h 17"),
+            Ok(Some(Command::Highlight(Selector::Id(17), false)))
+        );
+        assert_eq!(parse("unhighlight"), Ok(Some(Command::Unhighlight)));
+        assert!(parse("inspect 17 --hold").is_err());
     }
 
     #[test]

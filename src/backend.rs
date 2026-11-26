@@ -64,6 +64,7 @@ pub enum LiveReply {
 #[derive(Debug)]
 pub struct Highlights {
     pub visible_for: Duration,
+    pub held: bool,
     pub shown: Vec<ElementId>,
     pub skipped: Vec<(ElementId, String)>,
 }
@@ -157,7 +158,7 @@ impl Session {
 enum Operation {
     Inspect(ElementId, bool),
     Refresh(Option<ElementId>),
-    Highlight(Vec<ElementId>, u64),
+    Highlight(Vec<ElementId>, u64, bool),
 }
 
 enum Command {
@@ -245,7 +246,6 @@ impl Backend {
     }
 
     pub fn inspect(&self, id: ElementId, details: bool) -> Res<Request> {
-        self.overlay.clear();
         self.request(Operation::Inspect(id, details))
     }
 
@@ -258,11 +258,19 @@ impl Backend {
     }
 
     pub fn highlight_many(&self, ids: Vec<ElementId>) -> Res<Request> {
+        self.start_highlight(ids, false)
+    }
+
+    pub fn hold_highlight(&self, ids: Vec<ElementId>) -> Res<Request> {
+        self.start_highlight(ids, true)
+    }
+
+    fn start_highlight(&self, ids: Vec<ElementId>, hold: bool) -> Res<Request> {
         if ids.is_empty() {
             return Err("No elements to highlight.".into());
         }
         let generation = self.overlay.clear();
-        self.request(Operation::Highlight(ids, generation))
+        self.request(Operation::Highlight(ids, generation, hold))
     }
 
     pub fn clear_highlight(&self) {
@@ -346,6 +354,19 @@ struct Attached {
     next_poll: Instant,
     overlay: Overlay,
     highlighted: Option<(HashSet<ElementId>, u64)>,
+    held: Option<HeldHighlight>,
+}
+
+const HOLD_INTERVAL: Duration = Duration::from_millis(100);
+type Bounds = windows::Win32::Foundation::RECT;
+
+struct HeldHighlight {
+    ids: Vec<ElementId>,
+    generation: u64,
+    next: Instant,
+    cursor: usize,
+    bounds: BTreeMap<ElementId, Bounds>,
+    submitted: Vec<(ElementId, Bounds)>,
 }
 
 fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
@@ -469,6 +490,7 @@ impl Attached {
             next_poll: Instant::now(),
             overlay,
             highlighted: None,
+            held: None,
         }
     }
 
@@ -657,10 +679,11 @@ impl Attached {
             self.update_status();
             return true;
         }
+        let picked_tracking = self.track_highlight(automation, now);
         self.events(automation, now);
         let Some((branch, priority)) = self.jobs.pop(now, oldest) else {
             self.update_status();
-            return false;
+            return picked_tracking;
         };
         if self.scans.keys().any(|&other| {
             other != branch && (self.contains(other, branch) || self.contains(branch, other))
@@ -998,11 +1021,13 @@ impl Attached {
 
     fn live(&mut self, automation: &Automation, operation: Operation) -> Res<LiveReply> {
         match operation {
-            Operation::Inspect(id, details) => self
-                .inspect(automation, id, details)
-                .map(LiveReply::Inspection),
-            Operation::Highlight(ids, generation) => self
-                .highlight(automation, ids, generation)
+            Operation::Inspect(id, details) => {
+                self.clear_highlight();
+                self.inspect(automation, id, details)
+                    .map(LiveReply::Inspection)
+            }
+            Operation::Highlight(ids, generation, hold) => self
+                .highlight(automation, ids, generation, hold)
                 .map(LiveReply::Highlighted),
             Operation::Refresh(branch) => {
                 let branches = match branch {
@@ -1024,7 +1049,9 @@ impl Attached {
         automation: &Automation,
         mut ids: Vec<ElementId>,
         generation: u64,
+        hold: bool,
     ) -> Res<Highlights> {
+        self.held = None;
         let mut seen = HashSet::new();
         ids.retain(|id| seen.insert(*id));
         let mut bounds = Vec::new();
@@ -1033,13 +1060,7 @@ impl Attached {
             if !self.overlay.is_current(generation) {
                 return Err("The highlight request was superseded.".into());
             }
-            let result = self.revalidate(automation, id).and_then(|(ui, row)| {
-                let rect = platform::live_bounds(&ui, self.windows[&row.window].handle)?;
-                if rect.left >= rect.right || rect.top >= rect.bottom {
-                    return Err("The element has unusable bounds.".into());
-                }
-                Ok(rect)
-            });
+            let result = self.highlight_bounds(automation, id, true);
             match result {
                 Ok(rect) => bounds.push((id, rect)),
                 Err(error) => skipped.push((id, error)),
@@ -1047,9 +1068,12 @@ impl Attached {
         }
         let mut shown = Vec::new();
         if !bounds.is_empty() {
-            let pending: Vec<_> = bounds.iter().map(|(id, _)| *id).collect();
-            let drawn = self.overlay.show(bounds, generation)?;
-            for id in pending {
+            let drawn = self.overlay.show(
+                bounds.clone(),
+                generation,
+                (!hold).then_some(overlay::VISIBLE_FOR),
+            )?;
+            for &(id, _) in &bounds {
                 if drawn.contains(&id) {
                     shown.push(id);
                 } else {
@@ -1059,16 +1083,90 @@ impl Attached {
                     ));
                 }
             }
-            self.highlighted = (!drawn.is_empty()).then_some((drawn, generation));
+            if !hold {
+                self.highlighted = (!drawn.is_empty()).then_some((drawn, generation));
+            }
         }
-        if ids.len() == 1 && shown.is_empty() {
+        if hold {
+            bounds.sort_unstable_by_key(|(id, _)| *id);
+            self.held = Some(HeldHighlight {
+                ids,
+                generation,
+                next: Instant::now() + HOLD_INTERVAL,
+                cursor: 0,
+                bounds: bounds.iter().copied().collect(),
+                submitted: bounds,
+            });
+        } else if ids.len() == 1 && shown.is_empty() {
             return Err(skipped.pop().unwrap().1);
         }
         Ok(Highlights {
             visible_for: overlay::VISIBLE_FOR,
+            held: hold,
             shown,
             skipped,
         })
+    }
+
+    fn highlight_bounds(
+        &mut self,
+        automation: &Automation,
+        id: ElementId,
+        foreground: bool,
+    ) -> Res<Bounds> {
+        let (ui, row) = self.validate(automation, id, foreground)?;
+        let rect = platform::live_bounds(&ui, self.windows[&row.window].handle)?;
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            return Err("The element has unusable bounds.".into());
+        }
+        Ok(rect)
+    }
+
+    fn track_highlight(&mut self, automation: &Automation, now: Instant) -> bool {
+        let Some(mut held) = self.held.take() else {
+            return false;
+        };
+        if !self.overlay.is_current(held.generation) {
+            return false;
+        }
+        if now < held.next {
+            self.held = Some(held);
+            return false;
+        }
+        let until = Instant::now() + Duration::from_millis(8);
+        for _ in 0..8 {
+            let id = held.ids[held.cursor];
+            match self.highlight_bounds(automation, id, false) {
+                Ok(rect) => {
+                    held.bounds.insert(id, rect);
+                }
+                Err(_) => {
+                    held.bounds.remove(&id);
+                }
+            }
+            held.cursor += 1;
+            if held.cursor == held.ids.len() {
+                held.cursor = 0;
+                held.next = Instant::now() + HOLD_INTERVAL;
+                let next: Vec<_> = held
+                    .bounds
+                    .iter()
+                    .map(|(&id, &bounds)| (id, bounds))
+                    .collect();
+                if next != held.submitted {
+                    match self.overlay.show(next.clone(), held.generation, None) {
+                        Ok(_) => held.submitted = next,
+                        Err(error) => self.session.error(error),
+                    }
+                }
+                break;
+            }
+            if Instant::now() >= until {
+                break;
+            }
+        }
+        self.held = Some(held);
+        true
     }
 
     fn invalidate(&mut self, id: ElementId) {
@@ -1127,6 +1225,15 @@ impl Attached {
     }
 
     fn revalidate(&mut self, automation: &Automation, id: ElementId) -> Res<(UIElement, Element)> {
+        self.validate(automation, id, true)
+    }
+
+    fn validate(
+        &mut self,
+        automation: &Automation,
+        id: ElementId,
+        foreground: bool,
+    ) -> Res<(UIElement, Element)> {
         let node = self.nodes.get(&id).ok_or("Unknown element ID.")?;
         let mut row = node.row.clone();
         let ui = node
@@ -1168,13 +1275,22 @@ impl Attached {
         let ui = match ui {
             Ok(ui) => ui,
             Err(error) => {
-                self.invalidate(row.parent.unwrap_or(row.window));
+                if foreground {
+                    self.invalidate(row.parent.unwrap_or(row.window));
+                }
                 return Err(format!("Element {id} is unavailable: {error}"));
             }
         };
-        row.validated_at = Some(SystemTime::now());
-        self.nodes.get_mut(&id).unwrap().row = row.clone();
-        self.session.0.index.publish([row.clone()]);
+        let indexed = &self.nodes[&id].row;
+        if foreground
+            || row.name != indexed.name
+            || row.automation_id != indexed.automation_id
+            || row.control_type != indexed.control_type
+        {
+            row.validated_at = Some(SystemTime::now());
+            self.nodes.get_mut(&id).unwrap().row = row.clone();
+            self.session.0.index.publish([row.clone()]);
+        }
         Ok((ui, row))
     }
 }
@@ -1182,6 +1298,9 @@ impl Attached {
 impl Drop for Attached {
     fn drop(&mut self) {
         self.clear_highlight();
+        if let Some(held) = &self.held {
+            self.overlay.clear_if_current(held.generation);
+        }
     }
 }
 

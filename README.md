@@ -39,6 +39,8 @@ dump --name "Settings window" --exact > settings.txt
 
 `highlight` outlines all matching elements together and reports any it cannot draw. `inspect`, `children`, `dump`, and `refresh` accept the same filters. When several elements match, they list the element IDs so you can choose one.
 
+Use `h 17 --hold` to keep the outline visible as the element moves or resizes. It hides when the pinned element is off-screen and returns when that same element is drawable again. Use `unhighlight` to clear it, or issue another highlight without `--hold` for a new two-second outline.
+
 Quote filter values that contain spaces. Use `search -- --literal` to search for text that starts with `--`.
 
 Shortcuts are case-insensitive. Use `s` for search, `h` for highlight, `i` for inspect, `c` for children, `d` for dump, `r` for refresh, and `m` for more. Use `t` for targets, `a` for attach, `dt` for detach, `st` for status, `diag` for diagnostics, `?` for help, and `q` for quit. For example, `h --aid SaveButton --exact` works like the full highlight command.
