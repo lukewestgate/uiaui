@@ -170,6 +170,10 @@ impl Session {
         self.0.diagnostics.lock().unwrap().clone()
     }
 
+    pub fn last_update(&self) -> Option<SystemTime> {
+        self.0.diagnostics.lock().unwrap().last_update
+    }
+
     fn error(&self, error: impl Into<String>) {
         self.0.diagnostics.lock().unwrap().error(error.into());
     }

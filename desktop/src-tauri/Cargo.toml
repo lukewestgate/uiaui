@@ -3,12 +3,15 @@ name = "uiaui-desktop"
 version.workspace = true
 edition.workspace = true
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
-tauri-build = { version = "2" }
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2" }
+tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 uiaui-core = { path = "../../crates/uiaui-core", features = ["serde"] }

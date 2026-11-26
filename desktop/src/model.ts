@@ -18,8 +18,8 @@ export type Status = {
   partial: boolean; indexed: number; pending: number; error: string | null;
   event_warning: boolean; paused: boolean;
 };
-export type Pulse = { session: number; revision: number; status: Status };
-export type Snapshot = { session: number; revision: number; rows: Entry[]; status: Status };
+export type Pulse = { session: number; revision: number; status: Status; last_update: Timestamp | null };
+export type Snapshot = Pulse & { rows: Entry[] };
 export type Inspection = { element: ElementRow; properties: [string, string][]; patterns: string[] };
 export type WatchInfo = { element: number; available: boolean; options: { fields: string[]; interval: Duration } };
 export type WatchUpdate = { element: number; changes: { field: string; previous: string | null; current: string | null }[] };

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
     Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, Request, Scope,
@@ -170,6 +170,7 @@ pub struct Pulse {
     pub session: u64,
     pub revision: u64,
     pub status: Status,
+    pub last_update: Option<SystemTime>,
 }
 
 fn pulse_for(session: &Session) -> Pulse {
@@ -177,6 +178,7 @@ fn pulse_for(session: &Session) -> Pulse {
         session: session.id(),
         revision: session.revision(),
         status: session.status(),
+        last_update: session.last_update(),
     }
 }
 
@@ -272,22 +274,25 @@ pub struct Snapshot {
     revision: u64,
     rows: Vec<(Element, Freshness)>,
     status: Status,
+    last_update: Option<SystemTime>,
 }
 
 #[tauri::command]
-pub fn snapshot(state: State<Desktop>, session: u64) -> Result<Snapshot> {
-    let active = state.session(session)?;
-    let revision = active.revision();
-    Ok(Snapshot {
+pub async fn snapshot(app: AppHandle, session: u64) -> Result<Snapshot> {
+    let active = app.state::<Desktop>().session(session)?;
+    tauri::async_runtime::spawn_blocking(move || Snapshot {
         session,
-        revision,
+        revision: active.revision(),
         status: active.status(),
+        last_update: active.last_update(),
         rows: active
             .snapshot()
             .into_iter()
             .map(|(row, state)| ((*row).clone(), state))
             .collect(),
     })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
