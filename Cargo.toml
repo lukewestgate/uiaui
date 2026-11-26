@@ -1,21 +1,8 @@
-[package]
-name = "uiaui"
+[workspace]
+members = ["crates/uiaui-core", "crates/uiaui-cli"]
+default-members = ["crates/uiaui-cli"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
-nucleo-matcher = "0.3.1"
-
-[target.'cfg(windows)'.dependencies]
-rustyline = { version = "19.0.0", default-features = false }
-uiautomation = { version = "0.25.3", default-features = false, features = ["event", "input"] }
-windows = { version = "0.62.2", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_UI_Accessibility",
-    "Win32_UI_HiDpi",
-    "Win32_UI_WindowsAndMessaging",
-] }

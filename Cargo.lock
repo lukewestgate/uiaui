@@ -134,11 +134,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "uiaui"
+name = "uiaui-cli"
+version = "0.1.0"
+dependencies = [
+ "rustyline",
+ "uiaui-core",
+]
+
+[[package]]
+name = "uiaui-core"
 version = "0.1.0"
 dependencies = [
  "nucleo-matcher",
- "rustyline",
  "uiautomation",
  "windows",
 ]

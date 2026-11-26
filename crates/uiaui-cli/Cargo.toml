@@ -1,0 +1,12 @@
+[package]
+name = "uiaui-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "uiaui"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+uiaui-core = { path = "../uiaui-core" }
+rustyline = { version = "19.0.0", default-features = false }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
-use uiaui::{
+use uiaui_core::{
     Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Request, Results, Scope,
     SearchFilter, Session, Status, Target, Timing, WatchInfo, WatchOptions, WatchStream,
     WatchUpdate,
