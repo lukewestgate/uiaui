@@ -150,7 +150,12 @@ impl Index {
         self.0.write().unwrap().disconnected = true;
     }
 
-    pub(crate) fn replace_branch(&self, branch: ElementId, rows: Vec<Element>) -> Vec<ElementId> {
+    pub(crate) fn replace_branch(
+        &self,
+        branch: ElementId,
+        rows: Vec<Element>,
+        keep_stale: bool,
+    ) -> Vec<ElementId> {
         let mut data = self.0.write().unwrap();
         let mut children = BTreeMap::<_, Vec<_>>::new();
         for row in data.rows.values() {
@@ -171,7 +176,9 @@ impl Index {
         for row in rows {
             data.rows.insert(row.id, Arc::new(row));
         }
-        data.stale.remove(&branch);
+        if !keep_stale {
+            data.stale.remove(&branch);
+        }
         removed
     }
 }
@@ -223,7 +230,8 @@ mod tests {
         assert_eq!(
             index.replace_branch(
                 1,
-                vec![row(1, None, "root", ""), row(3, Some(1), "new", "")]
+                vec![row(1, None, "root", ""), row(3, Some(1), "new", "")],
+                false,
             ),
             [2]
         );

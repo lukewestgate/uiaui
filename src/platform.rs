@@ -17,6 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
+mod events;
+pub(crate) use events::{Subscription, cached_runtime};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Process,
@@ -154,6 +157,7 @@ pub(crate) struct Automation {
     pub client: UIAutomation,
     pub walker: UITreeWalker,
     pub cache: UICacheRequest,
+    events: UICacheRequest,
     _com: Com,
 }
 
@@ -168,6 +172,7 @@ const INDEX_PROPERTIES: &[UIProperty] = &[
     UIProperty::Name,
     UIProperty::AutomationId,
     UIProperty::ControlType,
+    UIProperty::RuntimeId,
 ];
 
 impl Automation {
@@ -185,10 +190,12 @@ impl Automation {
         for property in INDEX_PROPERTIES {
             cache.add_property(*property).map_err(ui_error)?;
         }
+        let events = events::event_cache(&client)?;
         Ok(Self {
             client,
             walker,
             cache,
+            events,
             _com: com,
         })
     }

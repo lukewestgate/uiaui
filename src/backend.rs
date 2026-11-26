@@ -1,7 +1,7 @@
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
-use crate::{Element, ElementId, Index, Results};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::{Diagnostics, Element, ElementId, Index, Results};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -10,6 +10,22 @@ use uiautomation::UIElement;
 
 type Res<T> = Result<T, String>;
 const WINDOW_POLL: Duration = Duration::from_secs(2);
+const EVENT_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub reconcile_min: Duration,
+    pub reconcile_max: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            reconcile_min: Duration::from_secs(10),
+            reconcile_max: Duration::from_secs(120),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -27,6 +43,7 @@ pub struct Status {
     pub indexed: usize,
     pub pending: usize,
     pub error: Option<String>,
+    pub event_warning: bool,
 }
 
 #[derive(Debug)]
@@ -56,6 +73,9 @@ struct SessionData {
     target: Target,
     index: Index,
     status: Mutex<Status>,
+    diagnostics: Mutex<Diagnostics>,
+    attached_at: Instant,
+    config: Config,
 }
 
 impl Session {
@@ -66,7 +86,15 @@ impl Session {
         &self.0.target
     }
     pub fn search(&self, query: &str) -> Results {
-        self.0.index.search(query)
+        let started = Instant::now();
+        let results = self.0.index.search(query);
+        self.0
+            .diagnostics
+            .lock()
+            .unwrap()
+            .search
+            .record(started.elapsed());
+        results
     }
     pub fn children(&self, parent: Option<ElementId>) -> Results {
         self.0.index.children(parent)
@@ -81,7 +109,18 @@ impl Session {
         status
     }
 
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.0.diagnostics.lock().unwrap().clone()
+    }
+
+    fn error(&self, error: impl Into<String>) {
+        self.0.diagnostics.lock().unwrap().error(error.into());
+    }
+
     fn close(&self, state: Connection, error: Option<String>) {
+        if let Some(error) = &error {
+            self.error(error.clone());
+        }
         self.0.index.disconnect();
         let mut status = self.0.status.lock().unwrap();
         status.connection = state;
@@ -107,10 +146,21 @@ pub struct Backend {
     sender: mpsc::Sender<Command>,
     next_request: AtomicU64,
     session: Option<Session>,
+    config: Config,
 }
 
 impl Backend {
     pub fn new() -> Res<Self> {
+        Self::with_config(Config::default())
+    }
+
+    pub fn with_config(config: Config) -> Res<Self> {
+        if config.reconcile_min.is_zero()
+            || config.reconcile_max < config.reconcile_min
+            || config.reconcile_max > Duration::from_secs(86_400)
+        {
+            return Err("Reconciliation requires 0 < minimum ≤ maximum ≤ 24 hours.".into());
+        }
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new()
             .name("uia-mta".into())
@@ -120,6 +170,7 @@ impl Backend {
             sender,
             next_request: AtomicU64::new(1),
             session: None,
+            config,
         })
     }
 
@@ -144,7 +195,11 @@ impl Backend {
                 indexed: 0,
                 pending: 0,
                 error: None,
+                event_warning: false,
             }),
+            diagnostics: Mutex::new(Diagnostics::default()),
+            attached_at: Instant::now(),
+            config: self.config,
         }));
         self.send(Command::Attach(session.clone()))?;
         self.session = Some(session.clone());
@@ -199,6 +254,11 @@ struct Node {
 struct Root {
     handle: isize,
     complete: bool,
+    subscription: Option<platform::Subscription>,
+    registration_failed: bool,
+    next_registration: Instant,
+    interval: Duration,
+    reconcile_at: Instant,
 }
 struct Cursor {
     parent: ElementId,
@@ -210,6 +270,17 @@ struct Scan {
     progressive: bool,
     queue: VecDeque<Cursor>,
     staged: BTreeMap<ElementId, Node>,
+    started: Instant,
+    priority: Priority,
+}
+
+enum Progress {
+    Running,
+    Finished {
+        changed: bool,
+        elapsed: Duration,
+        priority: Priority,
+    },
 }
 
 struct Attached {
@@ -218,9 +289,11 @@ struct Attached {
     windows: BTreeMap<ElementId, Root>,
     nodes: BTreeMap<ElementId, Node>,
     identities: HashMap<(ElementId, Vec<i32>), Vec<ElementId>>,
+    event_ids: HashMap<(ElementId, Vec<i32>), HashSet<ElementId>>,
     jobs: Scheduler,
     scans: BTreeMap<ElementId, Scan>,
     failures: BTreeMap<ElementId, (u32, String)>,
+    repeat: HashSet<ElementId>,
     next_poll: Instant,
 }
 
@@ -292,7 +365,24 @@ fn handle(command: Command, automation: &Res<Automation>, active: &mut Option<At
                         Connection::Detached | Connection::Unavailable
                     ) =>
                 {
-                    attached.live(automation, operation)
+                    let start = Instant::now();
+                    let result = attached.live(automation, operation);
+                    attached
+                        .session
+                        .0
+                        .diagnostics
+                        .lock()
+                        .unwrap()
+                        .live
+                        .record(start.elapsed());
+                    if let Err(error) = &result {
+                        attached.session.error(error.clone());
+                    }
+                    if attached.session.status().connection == Connection::Detached {
+                        Err("The target session was superseded.".into())
+                    } else {
+                        result
+                    }
                 }
                 _ => Err("The target session is unavailable.".into()),
             };
@@ -311,9 +401,11 @@ impl Attached {
             windows: BTreeMap::new(),
             nodes: BTreeMap::new(),
             identities: HashMap::new(),
+            event_ids: HashMap::new(),
             jobs: Scheduler::default(),
             scans: BTreeMap::new(),
             failures: BTreeMap::new(),
+            repeat: HashSet::new(),
             next_poll: Instant::now(),
         }
     }
@@ -335,6 +427,7 @@ impl Attached {
         status.partial =
             self.windows.is_empty() || self.windows.values().any(|root| !root.complete);
         status.pending = self.jobs.len();
+        status.event_warning = self.windows.values().any(|root| root.registration_failed);
         status.error = self
             .failures
             .values()
@@ -347,6 +440,15 @@ impl Attached {
         } else {
             Connection::Current
         };
+        if !status.partial {
+            self.session
+                .0
+                .diagnostics
+                .lock()
+                .unwrap()
+                .initial_coverage
+                .get_or_insert_with(|| self.session.0.attached_at.elapsed());
+        }
     }
 
     fn topology(&mut self, now: Instant) -> Res<()> {
@@ -396,6 +498,11 @@ impl Attached {
                 Root {
                     handle: window.handle,
                     complete: false,
+                    subscription: None,
+                    registration_failed: false,
+                    next_registration: now,
+                    interval: self.session.0.config.reconcile_min,
+                    reconcile_at: now + self.session.0.config.reconcile_min,
                 },
             );
             self.jobs.schedule(id, Priority::Discovery, now);
@@ -408,7 +515,7 @@ impl Attached {
             .session
             .0
             .index
-            .replace_branch(branch, Vec::new())
+            .replace_branch(branch, Vec::new(), false)
             .into_iter()
             .chain([branch])
         {
@@ -420,7 +527,15 @@ impl Attached {
         self.jobs.remove(id);
         self.scans.remove(&id);
         self.failures.remove(&id);
+        self.repeat.remove(&id);
         if let Some(old) = self.nodes.remove(&id) {
+            let key = (old.row.window, old.runtime.clone());
+            if let Some(ids) = self.event_ids.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.event_ids.remove(&key);
+                }
+            }
             if let Some(parent) = old.row.parent {
                 let key = (parent, old.runtime);
                 if let Some(ids) = self.identities.get_mut(&key) {
@@ -434,6 +549,12 @@ impl Attached {
     }
 
     fn remember(&mut self, node: Node) {
+        if !node.runtime.is_empty() {
+            self.event_ids
+                .entry((node.row.window, node.runtime.clone()))
+                .or_default()
+                .insert(node.row.id);
+        }
         if let Some(parent) = node.row.parent {
             let ids = self
                 .identities
@@ -460,29 +581,80 @@ impl Attached {
                     self.failures.remove(&0);
                 }
                 Err(error) => {
+                    self.session.error(error.clone());
                     self.failures.insert(0, (1, error));
                 }
             }
             self.update_status();
             return true;
         }
+        self.events(automation, now);
         let Some((branch, priority)) = self.jobs.pop(now, oldest) else {
+            self.update_status();
             return false;
         };
-        match self.step(automation, branch) {
-            Ok(true) => {
+        if self.scans.keys().any(|&other| {
+            other != branch && (self.contains(other, branch) || self.contains(branch, other))
+        }) {
+            self.jobs
+                .schedule(branch, priority, now + Duration::from_millis(15));
+            return true;
+        }
+        let start = Instant::now();
+        let result = self.step(automation, branch, priority);
+        self.session
+            .0
+            .diagnostics
+            .lock()
+            .unwrap()
+            .scan_step
+            .record(start.elapsed());
+        match result {
+            Ok(Progress::Finished {
+                changed,
+                elapsed,
+                priority,
+            }) => {
                 self.failures.remove(&branch);
+                let mut diagnostics = self.session.0.diagnostics.lock().unwrap();
+                diagnostics.last_update = Some(SystemTime::now());
+                match priority {
+                    Priority::Discovery => &mut diagnostics.discovery,
+                    Priority::Dirty => &mut diagnostics.refresh,
+                    Priority::Reconcile => &mut diagnostics.reconciliation,
+                }
+                .record(elapsed);
+                drop(diagnostics);
+                if let Some(root) = self.windows.get_mut(&branch) {
+                    let config = self.session.0.config;
+                    root.interval = if changed {
+                        config.reconcile_min
+                    } else if priority == Priority::Reconcile {
+                        (root.interval * 2).min(config.reconcile_max)
+                    } else {
+                        root.interval
+                    };
+                    root.reconcile_at = Instant::now() + root.interval;
+                }
+                if self.repeat.remove(&branch) {
+                    self.invalidate_after(branch, Instant::now() + EVENT_DELAY);
+                }
             }
-            Ok(false) => self.jobs.schedule(branch, priority, Instant::now()),
+            Ok(Progress::Running) => self.jobs.schedule(branch, priority, Instant::now()),
             Err(error) => {
                 self.scans.remove(&branch);
+                self.repeat.remove(&branch);
                 self.session.0.index.mark_stale(branch);
                 let attempts = self
                     .failures
                     .get(&branch)
                     .map_or(1, |(count, _)| count.saturating_add(1));
-                self.failures
-                    .insert(branch, (attempts, format!("Branch {branch}: {error}")));
+                let error = format!("Branch {branch}: {error}");
+                self.session.error(error.clone());
+                self.failures.insert(branch, (attempts, error));
+                if let Some(parent) = self.nodes.get(&branch).and_then(|node| node.row.parent) {
+                    self.invalidate_after(parent, Instant::now() + EVENT_DELAY);
+                }
                 let delay = Duration::from_millis(250 * (1 << attempts.min(6)));
                 self.jobs.schedule(branch, priority, Instant::now() + delay);
             }
@@ -491,7 +663,76 @@ impl Attached {
         true
     }
 
-    fn begin(&self, automation: &Automation, branch: ElementId) -> Res<Scan> {
+    fn events(&mut self, automation: &Automation, now: Instant) {
+        let mut work = HashSet::new();
+        let mut hints = 0;
+        for (&window, root) in &mut self.windows {
+            if now >= root.next_registration
+                && (root.subscription.is_none() || root.registration_failed)
+                && let Some(node) = self.nodes.get(&window)
+            {
+                let subscription = root.subscription.get_or_insert_with(|| {
+                    platform::Subscription::new(automation, node.ui.clone())
+                });
+                let errors = subscription.register(automation);
+                if root.registration_failed && errors.is_empty() {
+                    work.insert(window);
+                }
+                root.registration_failed = !errors.is_empty();
+                root.next_registration = now + self.session.0.config.reconcile_min;
+                for error in errors {
+                    self.session.error(format!("Window {window}: {error}"));
+                }
+            }
+            if let Some(subscription) = &root.subscription {
+                let (overflow, events) = subscription.drain();
+                if overflow {
+                    work.insert(window);
+                }
+                for event in events {
+                    hints += 1;
+                    let branch = self
+                        .event_ids
+                        .get(&(window, event.runtime))
+                        .filter(|ids| ids.len() == 1)
+                        .and_then(|ids| ids.iter().next())
+                        .and_then(|id| {
+                            if event.parent {
+                                self.nodes[id].row.parent
+                            } else {
+                                Some(*id)
+                            }
+                        })
+                        .unwrap_or(window);
+                    work.insert(branch);
+                }
+            }
+            if root.complete && now >= root.reconcile_at {
+                self.jobs.schedule(window, Priority::Reconcile, now);
+                root.reconcile_at = now + root.interval;
+            }
+        }
+        if hints > 0 {
+            self.session.0.diagnostics.lock().unwrap().events += hints;
+        }
+        for branch in work {
+            self.invalidate_after(branch, now + EVENT_DELAY);
+        }
+    }
+
+    fn contains(&self, branch: ElementId, mut node: ElementId) -> bool {
+        loop {
+            if branch == node {
+                return true;
+            }
+            let Some(parent) = self.nodes.get(&node).and_then(|node| node.row.parent) else {
+                return false;
+            };
+            node = parent;
+        }
+    }
+
+    fn begin(&self, automation: &Automation, branch: ElementId, priority: Priority) -> Res<Scan> {
         let index = &self.session.0.index;
         let (node, progressive) = if let Some(root) = self.windows.get(&branch) {
             let ui = automation.root(root.handle)?;
@@ -502,7 +743,7 @@ impl Attached {
             platform::read_core(&ui, &mut row)?;
             (
                 Node {
-                    runtime: Vec::new(),
+                    runtime: platform::cached_runtime(&ui),
                     ui,
                     row,
                 },
@@ -536,14 +777,21 @@ impl Attached {
                 previous: None,
             }]),
             staged: BTreeMap::from([(branch, node)]),
+            started: Instant::now(),
+            priority,
         })
     }
 
-    fn step(&mut self, automation: &Automation, branch: ElementId) -> Res<bool> {
+    fn step(
+        &mut self,
+        automation: &Automation,
+        branch: ElementId,
+        priority: Priority,
+    ) -> Res<Progress> {
         let started = self.scans.remove(&branch);
         let mut scan = match started {
             Some(scan) => scan,
-            None => self.begin(automation, branch)?,
+            None => self.begin(automation, branch, priority)?,
         };
         let mut published = Vec::new();
         if scan.progressive && !self.nodes.contains_key(&branch) {
@@ -555,6 +803,7 @@ impl Attached {
             });
         }
         let budget = Instant::now() + Duration::from_millis(8);
+        let mut processed = 0;
         for _ in 0..16 {
             let Some(cursor) = scan.queue.front_mut() else {
                 break;
@@ -571,9 +820,10 @@ impl Attached {
             cursor.previous = Some(ui.clone());
             let parent_id = parent.row.id;
             let window = parent.row.window;
-            let runtime = ui.get_runtime_id().unwrap_or_default();
+            let runtime = platform::cached_runtime(&ui);
             let mut row = blank(0, Some(parent_id), window);
             platform::read_core(&ui, &mut row)?;
+            processed += 1;
             let old = if scan.progressive {
                 None
             } else {
@@ -622,25 +872,54 @@ impl Attached {
         for node in published {
             self.remember(node);
         }
+        {
+            let mut diagnostics = self.session.0.diagnostics.lock().unwrap();
+            diagnostics.elements_processed += processed;
+            if !self.session.0.index.is_empty() {
+                diagnostics
+                    .first_result
+                    .get_or_insert_with(|| self.session.0.attached_at.elapsed());
+            }
+        }
         if !scan.queue.is_empty() {
             self.scans.insert(branch, scan);
-            return Ok(false);
+            return Ok(Progress::Running);
         }
-        self.finish(scan);
+        let priority = scan.priority;
+        let elapsed = scan.started.elapsed();
+        let changed = self.finish(scan);
         if let Some(root) = self.windows.get_mut(&branch) {
             root.complete = true;
         }
-        Ok(true)
+        Ok(Progress::Finished {
+            changed,
+            elapsed,
+            priority,
+        })
     }
 
-    fn finish(&mut self, scan: Scan) {
+    fn finish(&mut self, scan: Scan) -> bool {
+        let mut changed = scan.progressive
+            || scan.staged.values().any(|node| {
+                self.nodes.get(&node.row.id).is_none_or(|old| {
+                    old.row.name != node.row.name
+                        || old.row.automation_id != node.row.automation_id
+                        || old.row.control_type != node.row.control_type
+                })
+            });
         let rows = scan.staged.values().map(|node| node.row.clone()).collect();
-        for id in self.session.0.index.replace_branch(scan.branch, rows) {
+        for id in self.session.0.index.replace_branch(
+            scan.branch,
+            rows,
+            self.repeat.contains(&scan.branch),
+        ) {
+            changed = true;
             self.remove_node(id);
         }
         for (_, node) in scan.staged {
             self.remember(node);
         }
+        changed
     }
 
     fn live(&mut self, automation: &Automation, operation: Operation) -> Res<LiveReply> {
@@ -664,8 +943,15 @@ impl Attached {
     }
 
     fn invalidate(&mut self, id: ElementId) {
+        self.invalidate_after(id, Instant::now());
+    }
+
+    fn invalidate_after(&mut self, id: ElementId, ready: Instant) {
         self.session.0.index.mark_stale(id);
-        self.jobs.schedule(id, Priority::Dirty, Instant::now());
+        if self.scans.contains_key(&id) {
+            self.repeat.insert(id);
+        }
+        self.jobs.schedule(id, Priority::Dirty, ready);
     }
 
     fn inspect(
@@ -675,6 +961,10 @@ impl Attached {
         details: bool,
     ) -> Res<Inspection> {
         let (ui, element) = self.revalidate(automation, id)?;
+        if let Some(root) = self.windows.get_mut(&element.window) {
+            root.interval = self.session.0.config.reconcile_min;
+            root.reconcile_at = root.reconcile_at.min(Instant::now() + root.interval);
+        }
         let mut result = Inspection {
             element,
             properties: Vec::new(),
