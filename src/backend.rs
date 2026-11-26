@@ -101,6 +101,10 @@ impl Session {
     pub fn children(&self, parent: Option<ElementId>) -> Results {
         self.0.index.children(parent)
     }
+
+    pub fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
+        self.0.index.snapshot()
+    }
     pub fn element(&self, id: ElementId) -> Option<Arc<Element>> {
         self.0.index.element(id)
     }

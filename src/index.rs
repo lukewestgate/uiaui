@@ -132,7 +132,7 @@ impl Index {
         }
     }
 
-    fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
+    pub(crate) fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
         let data = self.0.read().unwrap();
         data.rows
             .values()

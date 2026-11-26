@@ -1,4 +1,5 @@
 use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 use uiaui::{
     Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Request, Results, Scope,
-    Session, Target, Timing,
+    Session, Status, Target, Timing,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -18,6 +19,7 @@ detach                   End the current session
 search [text]            Search indexed Names and AutomationIds
 more                     Show the next page of results
 children [id]            Show indexed roots or an element's children
+dump [id]                Print the indexed tree or an element's subtree
 inspect <id> [--details] Read live properties and optional patterns
 highlight <id>           Highlight current bounds for two seconds
 refresh [id]             Queue a refresh of the scope or a branch
@@ -36,6 +38,7 @@ enum Command<'a> {
     Search(&'a str),
     More,
     Children(Option<ElementId>),
+    Dump(Option<ElementId>),
     Inspect(ElementId, bool),
     Highlight(ElementId),
     Refresh(Option<ElementId>),
@@ -65,6 +68,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         "search" => Command::Search(rest),
         "more" if rest.is_empty() => Command::More,
         "children" => Command::Children(optional_id(rest)?),
+        "dump" => Command::Dump(optional_id(rest)?),
         "inspect" => {
             let mut words = rest.split_whitespace();
             let id = element_id(words.next().unwrap_or_default())?;
@@ -105,6 +109,12 @@ fn optional_id(value: &str) -> Res<Option<ElementId>> {
 struct Page {
     rows: Results,
     offset: usize,
+    view: View,
+}
+
+enum View {
+    Search,
+    Children(Option<Arc<Element>>),
 }
 
 struct Shell {
@@ -177,19 +187,34 @@ impl Shell {
             Command::Search(query) => {
                 let session = self.session()?;
                 let rows = session.search(query);
-                self.page = Some(Page { rows, offset: 0 });
+                self.page = Some(Page {
+                    rows,
+                    offset: 0,
+                    view: View::Search,
+                });
                 self.page_text()
             }
             Command::Children(parent) => {
                 let session = self.session()?;
-                if let Some(parent) = parent
-                    && session.element(parent).is_none()
-                {
-                    return Err("Unknown element ID.".into());
-                }
+                let branch = parent
+                    .map(|id| session.element(id).ok_or("Unknown element ID."))
+                    .transpose()?;
                 let rows = session.children(parent);
-                self.page = Some(Page { rows, offset: 0 });
+                self.page = Some(Page {
+                    rows,
+                    offset: 0,
+                    view: View::Children(branch),
+                });
                 self.page_text()
+            }
+            Command::Dump(root) => {
+                let session = self.session()?;
+                let snapshot = session.snapshot();
+                let (tree, count) = render_tree(&snapshot, root)?;
+                let noun = if count == 1 { "element" } else { "elements" };
+                let mut output = format!("Indexed UIA tree\n\n{tree}{count} indexed {noun}.");
+                append_coverage(&mut output, session.status());
+                output
             }
             Command::More => {
                 if !self
@@ -222,32 +247,40 @@ impl Shell {
         let status = session.status();
         let page = self.page.as_mut().unwrap();
         let end = (page.offset + PAGE_SIZE).min(page.rows.total);
-        let mut output = String::new();
-        for (row, _) in &page.rows.rows[page.offset..end] {
-            let freshness = match session.entry(row.id) {
-                None => "unavailable",
-                Some((_, Freshness::Stale)) => "stale",
-                Some((current, Freshness::Indexed))
-                    if (current.name != row.name
-                        || current.automation_id != row.automation_id
-                        || current.control_type != row.control_type) =>
+        let mut output = match &page.view {
+            View::Search => "Search results\n\n".into(),
+            View::Children(Some(parent)) => {
+                let mut heading = String::new();
+                write_element(&mut heading, parent, page_state(session, parent));
+                heading.push('\n');
+                heading
+            }
+            View::Children(None) => "Indexed roots\n\n".into(),
+        };
+        for (index, (row, _)) in (page.offset..end).zip(&page.rows.rows[page.offset..end]) {
+            if matches!(page.view, View::Children(Some(_))) {
+                output.push_str(branch_marker(index + 1 == page.rows.total));
+            }
+            write_element(&mut output, row, page_state(session, row));
+            output.push('\n');
+            if matches!(page.view, View::Search)
+                && let Some(parent) = row.parent
+            {
+                let _ = write!(output, "    in [#{parent}]");
+                if let Some(name) = session
+                    .element(parent)
+                    .and_then(|parent| parent.name.clone())
+                    && !name.is_empty()
                 {
-                    "stale"
+                    let _ = write!(output, " {:?}", safe(&name));
                 }
-                Some(_) => "indexed",
-            };
-            let _ = writeln!(
-                output,
-                "{:>5}  {:<14}  {:<11}  {}  AutomationId={}  parent={}  window={}",
-                row.id,
-                property(row.control_type.as_deref()),
-                freshness,
-                property(row.name.as_deref()),
-                property(row.automation_id.as_deref()),
-                row.parent.map_or("—".into(), |id| id.to_string()),
-                row.window
-            );
+                if parent != row.window {
+                    let _ = write!(output, " · window [#{}]", row.window);
+                }
+                output.push('\n');
+            }
         }
+        output.push('\n');
         if end == 0 {
             let _ = write!(output, "No indexed results.");
         } else {
@@ -263,16 +296,112 @@ impl Shell {
         if end < page.rows.total {
             output.push_str(" Type more for the next page.");
         }
-        if status.partial || status.pending > 0 {
-            output.push_str(
-                "\nThe index is incomplete or refreshing. Run the query again for updates.",
-            );
-        }
-        if let Some(error) = status.error {
-            let _ = write!(output, "\n{}", safe(&error));
-        }
+        append_coverage(&mut output, status);
         output
     }
+}
+
+fn append_coverage(output: &mut String, status: Status) {
+    if status.partial || status.pending > 0 {
+        output.push_str(
+            "\nThe index is incomplete or refreshing. Run the command again for updates.",
+        );
+    }
+    if let Some(error) = status.error {
+        let _ = write!(output, "\n{}", safe(&error));
+    }
+}
+
+fn page_state(session: &Session, row: &Element) -> Option<&'static str> {
+    match session.entry(row.id) {
+        None => Some("unavailable"),
+        Some((current, state))
+            if state == Freshness::Stale
+                || current.name != row.name
+                || current.automation_id != row.automation_id
+                || current.control_type != row.control_type =>
+        {
+            Some("stale")
+        }
+        Some(_) => None,
+    }
+}
+
+fn write_element(output: &mut String, row: &Element, state: Option<&str>) {
+    let kind = row
+        .control_type
+        .as_deref()
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("Element");
+    let _ = write!(output, "[#{}] {}", row.id, safe(kind));
+    if let Some(name) = row.name.as_deref().filter(|name| !name.is_empty()) {
+        let _ = write!(output, " {:?}", safe(name));
+    }
+    if let Some(id) = row.automation_id.as_deref().filter(|id| !id.is_empty()) {
+        let _ = write!(output, "  AutomationId={:?}", safe(id));
+    }
+    if let Some(state) = state {
+        let _ = write!(output, "  [{state}]");
+    }
+}
+
+fn branch_marker(last: bool) -> &'static str {
+    if last { "└── " } else { "├── " }
+}
+
+fn render_tree(
+    snapshot: &[(Arc<Element>, Freshness)],
+    root: Option<ElementId>,
+) -> Res<(String, usize)> {
+    let by_id: HashMap<_, _> = snapshot.iter().map(|entry| (entry.0.id, entry)).collect();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for entry in snapshot {
+        let parent = entry.0.parent.filter(|id| by_id.contains_key(id));
+        children.entry(parent).or_default().push(entry);
+    }
+    let roots = match root {
+        Some(id) => vec![*by_id.get(&id).ok_or("Unknown element ID.")?],
+        None => children.remove(&None).unwrap_or_default(),
+    };
+    let mut stack: Vec<_> = roots
+        .into_iter()
+        .rev()
+        .map(|entry| (entry, 0, true))
+        .collect();
+    let mut continuation = Vec::new();
+    let mut output = String::new();
+    let mut count = 0;
+    while let Some(((row, freshness), depth, last)) = stack.pop() {
+        if depth > 0 {
+            continuation.truncate(depth - 1);
+            for has_sibling in &continuation {
+                output.push_str(if *has_sibling { "│   " } else { "    " });
+            }
+            output.push_str(branch_marker(last));
+            continuation.push(!last);
+        }
+        write_element(
+            &mut output,
+            row,
+            (*freshness == Freshness::Stale).then_some("stale"),
+        );
+        output.push('\n');
+        count += 1;
+        if let Some(branch) = children.remove(&Some(row.id)) {
+            let len = branch.len();
+            stack.extend(
+                branch
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, entry)| (entry, depth + 1, i + 1 == len)),
+            );
+        }
+    }
+    if count > 0 {
+        output.push('\n');
+    }
+    Ok((output, count))
 }
 
 fn safe(text: &str) -> String {
@@ -367,26 +496,23 @@ fn diagnostics_text(session: &Session) -> String {
 fn live_text(id: u64, response: Res<LiveReply>) -> String {
     match response {
         Ok(LiveReply::Inspection(inspection)) => {
-            let Element {
-                id: element,
-                name,
-                automation_id,
-                control_type,
-                ..
-            } = inspection.element;
-            let mut output = format!(
-                "#{id} Element {element}\nName           {}\nAutomationId   {}\nControl type   {}",
-                property(name.as_deref()),
-                property(automation_id.as_deref()),
-                property(control_type.as_deref())
-            );
-            for (label, value) in inspection.properties {
-                let _ = write!(output, "\n{label:<22} {}", property(value.as_deref()));
+            let element = inspection.element;
+            let mut output = format!("#{id} Live inspection · element [#{}]\n", element.id);
+            for (label, value) in [
+                ("Name", element.name),
+                ("AutomationId", element.automation_id),
+                ("Control type", element.control_type),
+            ]
+            .into_iter()
+            .chain(inspection.properties)
+            {
+                let _ = write!(output, "\n  {label:<22} {}", property(value.as_deref()));
             }
             if !inspection.patterns.is_empty() {
                 let _ = write!(
                     output,
-                    "\nSupported patterns     {}",
+                    "\n  {:<22} {}",
+                    "Supported patterns",
                     inspection.patterns.join(", ")
                 );
             }
@@ -546,8 +672,59 @@ mod tests {
             Ok(Some(Command::Inspect(42, true)))
         );
         assert_eq!(parse("children"), Ok(Some(Command::Children(None))));
+        assert_eq!(parse("dump"), Ok(Some(Command::Dump(None))));
+        assert_eq!(parse("dump 42"), Ok(Some(Command::Dump(Some(42)))));
+        assert!(parse("dump 42 extra").is_err());
         assert!(parse("refresh 0").is_err());
         assert!(parse("inspect 42 --details extra").is_err());
         assert!(parse("attach 2 extra").is_err());
+    }
+
+    #[test]
+    fn dump_draws_sibling_continuations_and_limits_subtree_output() {
+        let row = |id, parent, name: &str, automation_id: Option<&str>, state| {
+            (
+                Arc::new(Element {
+                    id,
+                    parent,
+                    window: 1,
+                    name: Some(name.into()),
+                    automation_id: automation_id.map(str::to_owned),
+                    control_type: None,
+                    discovered_at: std::time::SystemTime::UNIX_EPOCH,
+                    validated_at: None,
+                }),
+                state,
+            )
+        };
+        let snapshot = [
+            row(1, None, "Window", None, Freshness::Indexed),
+            row(2, Some(1), "First", None, Freshness::Indexed),
+            row(3, Some(1), "Last", None, Freshness::Indexed),
+            row(4, Some(2), "Leaf\nname", Some("leaf"), Freshness::Stale),
+            row(5, Some(3), "Other", None, Freshness::Indexed),
+            row(6, None, "Another window", None, Freshness::Indexed),
+        ];
+        let (full, count) = render_tree(&snapshot, None).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(
+            full.lines().collect::<Vec<_>>(),
+            [
+                "[#1] Element \"Window\"",
+                "├── [#2] Element \"First\"",
+                "│   └── [#4] Element \"Leaf name\"  AutomationId=\"leaf\"  [stale]",
+                "└── [#3] Element \"Last\"",
+                "    └── [#5] Element \"Other\"",
+                "[#6] Element \"Another window\"",
+                "",
+            ]
+        );
+        let (subtree, count) = render_tree(&snapshot, Some(2)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            subtree,
+            "[#2] Element \"First\"\n└── [#4] Element \"Leaf name\"  AutomationId=\"leaf\"  [stale]\n\n"
+        );
+        assert!(render_tree(&snapshot, Some(42)).is_err());
     }
 }
