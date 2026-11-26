@@ -1,7 +1,7 @@
 mod index;
 mod scheduler;
 
-pub use index::{Element, ElementId, Freshness, Index, Results};
+pub use index::{Element, ElementId, Freshness, Index, Results, SearchFilter};
 
 #[cfg(windows)]
 mod backend;
@@ -11,7 +11,9 @@ mod diagnostics;
 mod platform;
 
 #[cfg(windows)]
-pub use backend::{Backend, Config, Connection, Inspection, LiveReply, Request, Session, Status};
+pub use backend::{
+    Backend, Config, Connection, Highlights, Inspection, LiveReply, Request, Session, Status,
+};
 #[cfg(windows)]
 pub use diagnostics::{Diagnostics, Timing};
 #[cfg(windows)]

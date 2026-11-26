@@ -1,3 +1,5 @@
+use crate::ElementId;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -24,9 +26,9 @@ pub(crate) struct Overlay {
 }
 
 struct Draw {
-    bounds: RECT,
+    bounds: Vec<(ElementId, RECT)>,
     generation: u64,
-    reply: mpsc::Sender<Result<(), String>>,
+    reply: mpsc::Sender<Result<HashSet<ElementId>, String>>,
 }
 
 impl Overlay {
@@ -56,7 +58,15 @@ impl Overlay {
         );
     }
 
-    pub fn show(&self, bounds: RECT, generation: u64) -> Result<(), String> {
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Relaxed) == generation
+    }
+
+    pub fn show(
+        &self,
+        bounds: Vec<(ElementId, RECT)>,
+        generation: u64,
+    ) -> Result<HashSet<ElementId>, String> {
         let (reply, result) = mpsc::channel();
         self.sender
             .send(Draw {
@@ -66,7 +76,7 @@ impl Overlay {
             })
             .map_err(|_| "The highlight renderer has stopped.")?;
         result
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| {
                 self.clear_if_current(generation);
                 Err("The highlight renderer did not respond.".into())
@@ -102,9 +112,10 @@ fn run(receiver: mpsc::Receiver<Draw>, generation: &AtomicU64) {
                 }
                 windows.clear();
                 let reply = match &renderer {
-                    Ok(renderer) => renderer.draw(draw.bounds).map(|shown| {
-                        windows = shown;
+                    Ok(renderer) => renderer.draw(&draw.bounds).map(|(drawn, shown)| {
+                        windows = drawn;
                         active = Some((draw.generation, Instant::now() + VISIBLE_FOR));
+                        shown
                     }),
                     Err(error) => Err(error.clone()),
                 };
@@ -194,10 +205,10 @@ impl Renderer {
         }
     }
 
-    fn draw(&self, bounds: RECT) -> Result<Vec<Window>, String> {
-        if !valid(bounds) {
-            return Err("The element has unusable bounds.".into());
-        }
+    fn draw(
+        &self,
+        bounds: &[(ElementId, RECT)],
+    ) -> Result<(Vec<Window>, HashSet<ElementId>), String> {
         unsafe extern "system" fn monitor(
             _: HMONITOR,
             _: HDC,
@@ -222,21 +233,33 @@ impl Renderer {
             return Err("Unable to enumerate monitors for the highlight.".into());
         }
         let mut windows = Vec::new();
+        let mut shown = HashSet::new();
         for monitor in monitors {
-            let Some(visible) = intersection(bounds, monitor) else {
+            let visible = bounds
+                .iter()
+                .filter_map(|(_, bounds)| intersection(*bounds, monitor))
+                .reduce(|a, b| RECT {
+                    left: a.left.min(b.left),
+                    top: a.top.min(b.top),
+                    right: a.right.max(b.right),
+                    bottom: a.bottom.max(b.bottom),
+                });
+            let Some(visible) = visible else {
                 continue;
             };
-            if let Some(window) = self.draw_on_monitor(bounds, visible)? {
+            if let Some(window) = self.draw_on_monitor(bounds, visible, &mut shown)? {
                 windows.push(window);
             }
         }
-        if windows.is_empty() {
-            return Err("The element's border is outside the visible monitors.".into());
-        }
-        Ok(windows)
+        Ok((windows, shown))
     }
 
-    fn draw_on_monitor(&self, bounds: RECT, visible: RECT) -> Result<Option<Window>, String> {
+    fn draw_on_monitor(
+        &self,
+        bounds: &[(ElementId, RECT)],
+        visible: RECT,
+        shown: &mut HashSet<ElementId>,
+    ) -> Result<Option<Window>, String> {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED
@@ -263,10 +286,11 @@ impl Renderer {
         let thickness = ((3 * dpi + 48) / 96) as i32;
         let region = Region::new(RECT::default())?;
         let mut has_border = false;
-        for edge in edges(bounds, thickness)
-            .into_iter()
-            .filter_map(|edge| intersection(edge, visible))
-        {
+        for (id, edge) in bounds.iter().flat_map(|(id, bounds)| {
+            edges(*bounds, thickness)
+                .into_iter()
+                .filter_map(move |edge| intersection(edge, visible).map(|edge| (id, edge)))
+        }) {
             let clipped = Region::new(RECT {
                 left: edge.left - visible.left,
                 top: edge.top - visible.top,
@@ -279,6 +303,7 @@ impl Renderer {
                 return Err("Unable to combine highlight regions.".into());
             }
             has_border = true;
+            shown.insert(*id);
         }
         if !has_border {
             return Ok(None);

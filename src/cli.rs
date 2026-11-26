@@ -1,4 +1,5 @@
 use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
@@ -9,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 use uiaui::{
     Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Request, Results, Scope,
-    Session, Status, Target, Timing,
+    SearchFilter, Session, Status, Target, Timing,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -18,15 +19,17 @@ const HELP: &str = "\
 targets                  List processes and their windows
 attach <number>          Attach to a target from the latest list
 detach                   End the current session
-search [text]            Search indexed Names and AutomationIds
+search [text] [filters]  Search indexed Names and AutomationIds
 more                     Show the next page of results
-children [id]            Show indexed roots or an element's children
-dump [id]                Print the indexed tree or an element's subtree
-inspect <id> [--details] Read live properties and supported patterns
-highlight <id>           Highlight current bounds for two seconds
-refresh [id]             Queue a refresh of the scope or a branch
+children [selector]      Show indexed roots or an element's children
+dump [selector]          Print the indexed tree or an element's subtree
+inspect <selector> [--details]  Read live properties and supported patterns
+highlight <selector>     Highlight all matching elements for two seconds
+refresh [selector]       Queue a refresh of the scope or a branch
 status                   Show coverage and freshness
 diagnostics              Show timings, events, and recent errors
+Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
+Add --exact for full Name/AutomationId matches. Quote values containing spaces.
 <command> > <file>       Write formatted output to a UTF-8 file
 help                     Show commands
 quit                     Exit the inspector";
@@ -38,17 +41,112 @@ enum Command<'a> {
     Targets,
     Attach(usize),
     Detach,
-    Search(&'a str),
+    Search(Cow<'a, str>, SearchFilter<'a>),
     More,
-    Children(Option<ElementId>),
-    Dump(Option<ElementId>),
-    Inspect(ElementId, bool),
-    Highlight(ElementId),
-    Refresh(Option<ElementId>),
+    Children(Option<Selector<'a>>),
+    Dump(Option<Selector<'a>>),
+    Inspect(Selector<'a>, bool),
+    Highlight(Selector<'a>),
+    Refresh(Option<Selector<'a>>),
     Status,
     Diagnostics,
     Help,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selector<'a> {
+    Id(ElementId),
+    Filter(SearchFilter<'a>),
+}
+
+#[derive(Default)]
+struct Arguments<'a> {
+    positional: Vec<&'a str>,
+    filter: SearchFilter<'a>,
+    details: bool,
+    used_options: bool,
+}
+
+fn arguments(mut rest: &str, allow_details: bool) -> Res<Arguments<'_>> {
+    let mut args = Arguments::default();
+    let mut options = true;
+    while let Some((word, quoted)) = next_argument(&mut rest)? {
+        if !options || quoted || !word.starts_with("--") {
+            args.positional.push(word);
+            continue;
+        }
+        args.used_options = true;
+        let field = match word {
+            "--" => {
+                options = false;
+                continue;
+            }
+            "--exact" if !args.filter.exact => {
+                args.filter.exact = true;
+                continue;
+            }
+            "--details" if allow_details && !args.details => {
+                args.details = true;
+                continue;
+            }
+            "--aid" => &mut args.filter.aid,
+            "--name" => &mut args.filter.name,
+            "--type" => &mut args.filter.control_type,
+            "--exact" => return Err("Duplicate option --exact.".into()),
+            "--details" if allow_details => return Err("Duplicate option --details.".into()),
+            _ => return Err(format!("Unknown option {word}.")),
+        };
+        if field.is_some() {
+            return Err(format!("Duplicate option {word}."));
+        }
+        let (value, _) = next_argument(&mut rest)?
+            .filter(|(value, quoted)| {
+                !value.trim().is_empty() && (*quoted || !value.starts_with("--"))
+            })
+            .ok_or_else(|| format!("Expected a value after {word}."))?;
+        *field = Some(value);
+    }
+    Ok(args)
+}
+
+fn next_argument<'a>(rest: &mut &'a str) -> Res<Option<(&'a str, bool)>> {
+    let input = rest.trim_start();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if let Some(quoted) = input.strip_prefix('"') {
+        let (word, next) = quoted.split_once('"').ok_or("Close the quoted argument.")?;
+        if !next.is_empty() && !next.starts_with(char::is_whitespace) {
+            return Err("Put a space after a quoted argument.".into());
+        }
+        *rest = next;
+        Ok(Some((word, true)))
+    } else {
+        let end = input.find(char::is_whitespace).unwrap_or(input.len());
+        *rest = &input[end..];
+        Ok(Some((&input[..end], false)))
+    }
+}
+
+impl Arguments<'_> {
+    fn has_filters(&self) -> bool {
+        self.filter.aid.is_some()
+            || self.filter.name.is_some()
+            || self.filter.control_type.is_some()
+    }
+}
+
+fn selector<'a>(args: &Arguments<'a>) -> Res<Option<Selector<'a>>> {
+    match args.positional.as_slice() {
+        [] if args.has_filters() => Ok(Some(Selector::Filter(args.filter))),
+        [] if !args.filter.exact => Ok(None),
+        [id] if !args.has_filters() && !args.filter.exact => {
+            element_id(id).map(Selector::Id).map(Some)
+        }
+        [] => Err("Use --exact with a filter.".into()),
+        _ => Err("Use one numeric element ID or one or more filters.".into()),
+    }
 }
 
 fn parse(line: &str) -> Res<Option<Command<'_>>> {
@@ -58,7 +156,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
     }
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
-    let bad_args = || format!("Invalid arguments for {verb}. Type help for usage.");
+    let bad_args = || format!("Invalid arguments for {verb}.");
     let command = match verb.to_ascii_lowercase().as_str() {
         "targets" if rest.is_empty() => Command::Targets,
         "attach" => Command::Attach(
@@ -68,31 +166,40 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
                 .ok_or_else(bad_args)?,
         ),
         "detach" if rest.is_empty() => Command::Detach,
-        "search" => Command::Search(
-            rest.strip_prefix('"')
-                .and_then(|value| value.strip_suffix('"'))
-                .unwrap_or(rest),
-        ),
-        "more" if rest.is_empty() => Command::More,
-        "children" => Command::Children(optional_id(rest)?),
-        "dump" => Command::Dump(optional_id(rest)?),
-        "inspect" => {
-            let mut words = rest.split_whitespace();
-            let id = element_id(words.next().unwrap_or_default())?;
-            let details = match (words.next(), words.next()) {
-                (None, None) => false,
-                (Some("--details"), None) => true,
-                _ => return Err(bad_args()),
+        "search" => {
+            let args = arguments(rest, false)?;
+            let query = if args.used_options {
+                Cow::Owned(args.positional.join(" "))
+            } else if let [one] = args.positional.as_slice() {
+                Cow::Borrowed(*one)
+            } else {
+                Cow::Borrowed(rest)
             };
-            Command::Inspect(id, details)
+            if args.filter.exact && query.trim().is_empty() && !args.has_filters() {
+                return Err("Use --exact with search text or a filter.".into());
+            }
+            Command::Search(query, args.filter)
         }
-        "highlight" => Command::Highlight(element_id(rest)?),
-        "refresh" => Command::Refresh(optional_id(rest)?),
+        "more" if rest.is_empty() => Command::More,
+        "children" => Command::Children(selector(&arguments(rest, false)?)?),
+        "dump" => Command::Dump(selector(&arguments(rest, false)?)?),
+        "inspect" => {
+            let args = arguments(rest, true)?;
+            Command::Inspect(
+                selector(&args)?.ok_or("Inspect requires an element ID or filter.")?,
+                args.details,
+            )
+        }
+        "highlight" => Command::Highlight(
+            selector(&arguments(rest, false)?)?
+                .ok_or("Highlight requires an element ID or filter.")?,
+        ),
+        "refresh" => Command::Refresh(selector(&arguments(rest, false)?)?),
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
         "quit" | "exit" if rest.is_empty() => Command::Quit,
-        _ => return Err("Unknown command or extra arguments. Type help for usage.".into()),
+        _ => return Err("Unknown command or extra arguments.".into()),
     };
     Ok(Some(command))
 }
@@ -103,14 +210,6 @@ fn element_id(value: &str) -> Res<ElementId> {
         .ok()
         .filter(|id| *id > 0)
         .ok_or_else(|| "Expected a positive element ID.".into())
-}
-
-fn optional_id(value: &str) -> Res<Option<ElementId>> {
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        element_id(value).map(Some)
-    }
 }
 
 fn split_redirection(line: &str) -> Res<(&str, Option<&Path>)> {
@@ -181,6 +280,41 @@ impl Shell {
             .ok_or_else(|| "Choose a target first. Type targets to list them.".into())
     }
 
+    fn select(
+        &mut self,
+        selector: Option<Selector<'_>>,
+        multiple: bool,
+    ) -> Res<Option<Vec<ElementId>>> {
+        match selector {
+            None => Ok(Some(Vec::new())),
+            Some(Selector::Id(id)) => Ok(Some(vec![id])),
+            Some(Selector::Filter(filter)) => {
+                let rows = self.session()?.search_with("", filter);
+                if can_select(rows.total, multiple) {
+                    return Ok(Some(rows.rows.iter().map(|(row, _)| row.id).collect()));
+                }
+                self.page = Some(Page {
+                    rows,
+                    offset: 0,
+                    view: View::Search,
+                });
+                Ok(None)
+            }
+        }
+    }
+
+    fn selection_text(&mut self) -> Outcome {
+        let multiple = self.page.as_ref().is_some_and(|page| page.rows.total > 1);
+        let results = self.page_text();
+        Outcome::Text(if multiple {
+            format!(
+                "Several elements match. Choose a numeric element ID or narrow the filters.\n\n{results}"
+            )
+        } else {
+            results
+        })
+    }
+
     fn command(&mut self, command: Command<'_>) -> Res<Outcome> {
         let text = match command {
             Command::Targets => {
@@ -228,9 +362,9 @@ impl Shell {
                 self.page = None;
                 "Detached.".into()
             }
-            Command::Search(query) => {
+            Command::Search(query, filter) => {
                 let session = self.session()?;
-                let rows = session.search(query);
+                let rows = session.search_with(&query, filter);
                 self.page = Some(Page {
                     rows,
                     offset: 0,
@@ -238,7 +372,11 @@ impl Shell {
                 });
                 self.page_text()
             }
-            Command::Children(parent) => {
+            Command::Children(selector) => {
+                let Some(ids) = self.select(selector, false)? else {
+                    return Ok(self.selection_text());
+                };
+                let parent = ids.first().copied();
                 let session = self.session()?;
                 let branch = parent
                     .map(|id| session.element(id).ok_or("Unknown element ID."))
@@ -251,7 +389,11 @@ impl Shell {
                 });
                 self.page_text()
             }
-            Command::Dump(root) => {
+            Command::Dump(selector) => {
+                let Some(ids) = self.select(selector, false)? else {
+                    return Ok(self.selection_text());
+                };
+                let root = ids.first().copied();
                 let session = self.session()?;
                 let snapshot = session.snapshot();
                 let (tree, count) = render_tree(&snapshot, root)?;
@@ -275,11 +417,27 @@ impl Shell {
                 .session()
                 .map_or_else(|| "No target attached.".into(), status_text),
             Command::Diagnostics => diagnostics_text(self.session()?),
-            Command::Inspect(id, details) => {
-                return self.backend.inspect(id, details).map(Outcome::Live);
+            Command::Inspect(selector, details) => {
+                let Some(ids) = self.select(Some(selector), false)? else {
+                    return Ok(self.selection_text());
+                };
+                return self.backend.inspect(ids[0], details).map(Outcome::Live);
             }
-            Command::Highlight(id) => return self.backend.highlight(id).map(Outcome::Live),
-            Command::Refresh(id) => return self.backend.refresh(id).map(Outcome::Live),
+            Command::Highlight(selector) => {
+                let Some(ids) = self.select(Some(selector), true)? else {
+                    return Ok(self.selection_text());
+                };
+                return self.backend.highlight_many(ids).map(Outcome::Live);
+            }
+            Command::Refresh(selector) => {
+                let Some(ids) = self.select(selector, false)? else {
+                    return Ok(self.selection_text());
+                };
+                return self
+                    .backend
+                    .refresh(ids.first().copied())
+                    .map(Outcome::Live);
+            }
             Command::Help => HELP.into(),
             Command::Quit => return Ok(Outcome::Quit),
         };
@@ -343,6 +501,10 @@ impl Shell {
         append_coverage(&mut output, status);
         output
     }
+}
+
+fn can_select(count: usize, multiple: bool) -> bool {
+    count == 1 || (multiple && count > 1)
 }
 
 fn append_coverage(output: &mut String, status: Status) {
@@ -564,8 +726,22 @@ fn live_text(id: u64, response: LiveReply) -> String {
             output
         }
         LiveReply::RefreshQueued => format!("#{id} Refresh queued."),
-        LiveReply::Highlighted(duration) => {
-            format!("#{id} Highlighted for {} seconds.", duration.as_secs())
+        LiveReply::Highlighted(highlights) => {
+            let seconds = highlights.visible_for.as_secs();
+            if highlights.shown.len() == 1 && highlights.skipped.is_empty() {
+                return format!("#{id} Highlighted for {seconds} seconds.");
+            }
+            let mut output = format!(
+                "#{id} Highlighted {} elements for {seconds} seconds.",
+                highlights.shown.len()
+            );
+            if !highlights.skipped.is_empty() {
+                let _ = write!(output, "\nSkipped {}", highlights.skipped.len());
+            }
+            for (element, error) in highlights.skipped {
+                let _ = write!(output, "\n  [#{element}] {}", safe(&error));
+            }
+            output
         }
     }
 }
@@ -649,7 +825,10 @@ fn handle_line(
             return true;
         }
     };
-    match parse(command).and_then(|cmd| cmd.map(|cmd| shell.command(cmd)).transpose()) {
+    match parse(command)
+        .map_err(|error| format!("{error} Type help for usage."))
+        .and_then(|cmd| cmd.map(|cmd| shell.command(cmd)).transpose())
+    {
         Ok(Some(Outcome::Quit)) if path.is_some() => {
             eprintln!("The quit command has no output to redirect.")
         }
@@ -772,15 +951,21 @@ mod tests {
     fn keeps_search_text_and_validates_element_arguments() {
         assert_eq!(
             parse(" search  File   Name "),
-            Ok(Some(Command::Search("File   Name")))
+            Ok(Some(Command::Search(
+                Cow::Borrowed("File   Name"),
+                SearchFilter::default()
+            )))
         );
         assert_eq!(
             parse("inspect 42 --details"),
-            Ok(Some(Command::Inspect(42, true)))
+            Ok(Some(Command::Inspect(Selector::Id(42), true)))
         );
         assert_eq!(parse("children"), Ok(Some(Command::Children(None))));
         assert_eq!(parse("dump"), Ok(Some(Command::Dump(None))));
-        assert_eq!(parse("dump 42"), Ok(Some(Command::Dump(Some(42)))));
+        assert_eq!(
+            parse("dump 42"),
+            Ok(Some(Command::Dump(Some(Selector::Id(42)))))
+        );
         assert!(parse("dump 42 extra").is_err());
         assert!(parse("refresh 0").is_err());
         assert!(parse("inspect 42 --details extra").is_err());
@@ -791,7 +976,13 @@ mod tests {
     fn parses_redirection_with_quoted_paths_and_search_text() {
         let (command, path) =
             split_redirection(r#"search "Score > 50" > "results folder\search.txt""#).unwrap();
-        assert_eq!(parse(command), Ok(Some(Command::Search("Score > 50"))));
+        assert_eq!(
+            parse(command),
+            Ok(Some(Command::Search(
+                Cow::Borrowed("Score > 50"),
+                SearchFilter::default()
+            )))
+        );
         assert_eq!(path, Some(Path::new(r"results folder\search.txt")));
         assert_eq!(
             split_redirection("dump>tree.txt"),
@@ -811,6 +1002,49 @@ mod tests {
         ] {
             assert!(split_redirection(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn filters_select_by_fields_and_bulk_is_only_enabled_for_highlight() {
+        let filter = SearchFilter {
+            aid: Some("Save > All"),
+            name: None,
+            control_type: Some("Button"),
+            exact: true,
+        };
+        let (command, path) =
+            split_redirection(r#"highlight --aid "Save > All" --type Button --exact > report.txt"#)
+                .unwrap();
+        assert_eq!(
+            parse(command),
+            Ok(Some(Command::Highlight(Selector::Filter(filter))))
+        );
+        assert_eq!(path, Some(Path::new("report.txt")));
+        assert_eq!(
+            parse(r#"inspect --name "Main menu" --details"#),
+            Ok(Some(Command::Inspect(
+                Selector::Filter(SearchFilter {
+                    name: Some("Main menu"),
+                    ..SearchFilter::default()
+                }),
+                true
+            )))
+        );
+        for line in [
+            "search --aid",
+            "search --exact",
+            "search --typo X",
+            "search --aid A --aid B",
+            "highlight 4 --aid A",
+            "inspect --details",
+            "dump --exact",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+        assert!(!can_select(0, true));
+        assert!(can_select(1, false));
+        assert!(!can_select(2, false));
+        assert!(can_select(2, true));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::platform::overlay::{self, Overlay};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
-use crate::{Diagnostics, Element, ElementId, Freshness, Index, Results};
+use crate::{Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,7 +58,14 @@ pub struct Inspection {
 pub enum LiveReply {
     Inspection(Inspection),
     RefreshQueued,
-    Highlighted(Duration),
+    Highlighted(Highlights),
+}
+
+#[derive(Debug)]
+pub struct Highlights {
+    pub visible_for: Duration,
+    pub shown: Vec<ElementId>,
+    pub skipped: Vec<(ElementId, String)>,
 }
 
 pub struct Request {
@@ -88,8 +95,12 @@ impl Session {
         &self.0.target
     }
     pub fn search(&self, query: &str) -> Results {
+        self.search_with(query, SearchFilter::default())
+    }
+
+    pub fn search_with(&self, query: &str, filter: SearchFilter<'_>) -> Results {
         let started = Instant::now();
-        let results = self.0.index.search(query);
+        let results = self.0.index.search_with(query, filter);
         self.0
             .diagnostics
             .lock()
@@ -146,7 +157,7 @@ impl Session {
 enum Operation {
     Inspect(ElementId, bool),
     Refresh(Option<ElementId>),
-    Highlight(ElementId, u64),
+    Highlight(Vec<ElementId>, u64),
 }
 
 enum Command {
@@ -243,8 +254,15 @@ impl Backend {
     }
 
     pub fn highlight(&self, id: ElementId) -> Res<Request> {
+        self.highlight_many(vec![id])
+    }
+
+    pub fn highlight_many(&self, ids: Vec<ElementId>) -> Res<Request> {
+        if ids.is_empty() {
+            return Err("No elements to highlight.".into());
+        }
         let generation = self.overlay.clear();
-        self.request(Operation::Highlight(id, generation))
+        self.request(Operation::Highlight(ids, generation))
     }
 
     pub fn clear_highlight(&self) {
@@ -327,7 +345,7 @@ struct Attached {
     repeat: HashSet<ElementId>,
     next_poll: Instant,
     overlay: Overlay,
-    highlighted: Option<(ElementId, u64)>,
+    highlighted: Option<(HashSet<ElementId>, u64)>,
 }
 
 fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
@@ -568,7 +586,11 @@ impl Attached {
     }
 
     fn remove_node(&mut self, id: ElementId) {
-        if self.highlighted.is_some_and(|(element, _)| element == id) {
+        if self
+            .highlighted
+            .as_ref()
+            .is_some_and(|(elements, _)| elements.contains(&id))
+        {
             self.clear_highlight();
         }
         self.jobs.remove(id);
@@ -979,14 +1001,9 @@ impl Attached {
             Operation::Inspect(id, details) => self
                 .inspect(automation, id, details)
                 .map(LiveReply::Inspection),
-            Operation::Highlight(id, generation) => {
-                let (ui, row) = self.revalidate(automation, id)?;
-                let handle = self.windows[&row.window].handle;
-                let bounds = platform::live_bounds(&ui, handle)?;
-                self.overlay.show(bounds, generation)?;
-                self.highlighted = Some((id, generation));
-                Ok(LiveReply::Highlighted(overlay::VISIBLE_FOR))
-            }
+            Operation::Highlight(ids, generation) => self
+                .highlight(automation, ids, generation)
+                .map(LiveReply::Highlighted),
             Operation::Refresh(branch) => {
                 let branches = match branch {
                     Some(id) if self.nodes.contains_key(&id) => vec![id],
@@ -1002,6 +1019,58 @@ impl Attached {
         }
     }
 
+    fn highlight(
+        &mut self,
+        automation: &Automation,
+        mut ids: Vec<ElementId>,
+        generation: u64,
+    ) -> Res<Highlights> {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+        let mut bounds = Vec::new();
+        let mut skipped = Vec::new();
+        for &id in &ids {
+            if !self.overlay.is_current(generation) {
+                return Err("The highlight request was superseded.".into());
+            }
+            let result = self.revalidate(automation, id).and_then(|(ui, row)| {
+                let rect = platform::live_bounds(&ui, self.windows[&row.window].handle)?;
+                if rect.left >= rect.right || rect.top >= rect.bottom {
+                    return Err("The element has unusable bounds.".into());
+                }
+                Ok(rect)
+            });
+            match result {
+                Ok(rect) => bounds.push((id, rect)),
+                Err(error) => skipped.push((id, error)),
+            }
+        }
+        let mut shown = Vec::new();
+        if !bounds.is_empty() {
+            let pending: Vec<_> = bounds.iter().map(|(id, _)| *id).collect();
+            let drawn = self.overlay.show(bounds, generation)?;
+            for id in pending {
+                if drawn.contains(&id) {
+                    shown.push(id);
+                } else {
+                    skipped.push((
+                        id,
+                        "The element's border is outside the visible monitors.".into(),
+                    ));
+                }
+            }
+            self.highlighted = (!drawn.is_empty()).then_some((drawn, generation));
+        }
+        if ids.len() == 1 && shown.is_empty() {
+            return Err(skipped.pop().unwrap().1);
+        }
+        Ok(Highlights {
+            visible_for: overlay::VISIBLE_FOR,
+            shown,
+            skipped,
+        })
+    }
+
     fn invalidate(&mut self, id: ElementId) {
         self.invalidate_after(id, Instant::now());
     }
@@ -1009,7 +1078,8 @@ impl Attached {
     fn invalidate_after(&mut self, id: ElementId, ready: Instant) {
         if self
             .highlighted
-            .is_some_and(|(element, _)| self.contains(id, element))
+            .as_ref()
+            .is_some_and(|(elements, _)| elements.iter().any(|&element| self.contains(id, element)))
         {
             self.clear_highlight();
         }

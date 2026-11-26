@@ -28,6 +28,19 @@ Use a selector from your own `targets` output and the number from an element's `
 
 To search by AutomationId, type `search SaveButton` with the ID you want. Search checks both Name and AutomationId and puts exact AutomationId matches first.
 
+Use `--aid`, `--name`, and `--type` to narrow results. All supplied filters must match. Name and AutomationId use fuzzy matching by default. Add `--exact` for full case-insensitive text matches. Control types such as `Button` always match the full type.
+
+```text
+search --aid SaveButton --type Button --exact
+highlight --name Save --type Button --exact
+inspect --aid SaveButton --exact --details
+dump --name "Settings window" --exact > settings.txt
+```
+
+`highlight` outlines all matching elements together and reports any it cannot draw. `inspect`, `children`, `dump`, and `refresh` accept the same filters. When several elements match, they list the element IDs so you can choose one.
+
+Quote filter values that contain spaces. Use `search -- --literal` to search for text that starts with `--`.
+
 `inspect <id> --details` reads the selected element's exposed UIA properties, including bounds, IDs, accessibility metadata, and readable pattern values. It lists supported patterns separately. The properties available depend on the target's UIA provider.
 
 `dump` prints the full indexed tree and `dump <id>` prints just that subtree. `children` lists indexed roots and `children <id>` shows one level beneath an element. `more` pages through the last search or children listing. Run the command again to pick up updates. `help` lists every command and `quit` exits.

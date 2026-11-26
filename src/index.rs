@@ -6,6 +6,14 @@ use std::time::SystemTime;
 
 pub type ElementId = u64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchFilter<'a> {
+    pub aid: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub control_type: Option<&'a str>,
+    pub exact: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Element {
     pub id: ElementId,
@@ -86,40 +94,48 @@ impl Index {
     }
 
     pub fn search(&self, query: &str) -> Results {
-        let query = query.trim();
-        let folded = query.to_lowercase();
-        let fuzzy = Atom::new(
-            query,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-            false,
-        );
+        self.search_with(query, SearchFilter::default())
+    }
+
+    pub fn search_with(&self, query: &str, filter: SearchFilter<'_>) -> Results {
+        let query = Term::new(query.trim(), filter.exact);
+        let aid = filter.aid.map(|value| Term::new(value, filter.exact));
+        let name = filter.name.map(|value| Term::new(value, filter.exact));
+        let control_type = filter.control_type.map(str::to_lowercase);
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut utf32 = Vec::new();
         let mut matches = Vec::new();
         for (row, state) in self.snapshot() {
-            let mut score = query.is_empty().then_some((0, 0));
-            for (text, exact) in [(row.name.as_deref(), 4), (row.automation_id.as_deref(), 5)] {
-                let Some(text) = text.filter(|text| !text.is_empty() && !query.is_empty()) else {
-                    continue;
-                };
-                let text_folded = text.to_lowercase();
-                let candidate = if text_folded == folded {
-                    Some((exact, 0))
-                } else if text_folded.starts_with(&folded) {
-                    Some((3, 0))
-                } else if text_folded.contains(&folded) {
-                    Some((2, 0))
-                } else {
-                    fuzzy
-                        .score(Utf32Str::new(text, &mut utf32), &mut matcher)
-                        .map(|score| (1, score))
-                };
-                score = score.max(candidate);
+            if control_type.as_ref().is_some_and(|expected| {
+                row.control_type
+                    .as_deref()
+                    .is_none_or(|actual| actual.to_lowercase() != *expected)
+            }) {
+                continue;
             }
-            if let Some(score) = score {
-                matches.push((score, row, state));
+            let mut score =
+                |term: &Term, text, exact| term.score(text, exact, &mut matcher, &mut utf32);
+            let aid_score = aid.as_ref().map_or(Some((0, 0)), |term| {
+                score(term, row.automation_id.as_deref(), 5)
+            });
+            let name_score = name
+                .as_ref()
+                .map_or(Some((0, 0)), |term| score(term, row.name.as_deref(), 4));
+            let Some(aid_score) = aid_score else { continue };
+            let Some(name_score) = name_score else {
+                continue;
+            };
+            let query_score = if query.folded.is_empty() {
+                Some((0, 0))
+            } else {
+                score(&query, row.name.as_deref(), 4).max(score(
+                    &query,
+                    row.automation_id.as_deref(),
+                    5,
+                ))
+            };
+            if let Some(query_score) = query_score {
+                matches.push(((query_score, aid_score, name_score), row, state));
             }
         }
         matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
@@ -188,6 +204,52 @@ impl Index {
     }
 }
 
+struct Term {
+    folded: String,
+    fuzzy: Option<Atom>,
+}
+
+impl Term {
+    fn new(query: &str, exact: bool) -> Self {
+        Self {
+            folded: query.to_lowercase(),
+            fuzzy: (!exact && !query.is_empty()).then(|| {
+                Atom::new(
+                    query,
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                    false,
+                )
+            }),
+        }
+    }
+
+    fn score(
+        &self,
+        text: Option<&str>,
+        exact: u8,
+        matcher: &mut Matcher,
+        utf32: &mut Vec<char>,
+    ) -> Option<(u8, u16)> {
+        let text = text.filter(|text| !text.is_empty())?;
+        let folded = text.to_lowercase();
+        if folded == self.folded {
+            return Some((exact, 0));
+        }
+        let fuzzy = self.fuzzy.as_ref()?;
+        if folded.starts_with(&self.folded) {
+            Some((3, 0))
+        } else if folded.contains(&self.folded) {
+            Some((2, 0))
+        } else {
+            fuzzy
+                .score(Utf32Str::new(text, utf32), matcher)
+                .map(|score| (1, score))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +306,57 @@ mod tests {
         assert_eq!(index.search("new").rows[0].1, Freshness::Indexed);
         index.disconnect();
         assert_eq!(index.search("new").rows[0].1, Freshness::Stale);
+    }
+
+    #[test]
+    fn field_filters_intersect_and_exact_preserves_duplicate_matches() {
+        let typed = |id, name, automation_id, kind: &str| {
+            let mut row = row(id, None, name, automation_id);
+            row.control_type = Some(kind.into());
+            row
+        };
+        let index = Index::default();
+        index.publish([
+            typed(1, "Save", "SaveButton", "Button"),
+            typed(2, "Save", "savebutton", "Button"),
+            typed(3, "SaveButton", "OtherId", "Button"),
+            typed(4, "Save", "SaveButton", "Edit"),
+            typed(5, "Save as", "SaveButton", "Button"),
+        ]);
+        let filter = SearchFilter {
+            aid: Some("SAVEBUTTON"),
+            name: Some("save"),
+            control_type: Some("button"),
+            exact: true,
+        };
+        let ids = |results: Results| {
+            results
+                .rows
+                .into_iter()
+                .map(|(row, _)| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(index.search_with("", filter)), [1, 2]);
+        assert_eq!(
+            ids(index.search_with(
+                "",
+                SearchFilter {
+                    exact: false,
+                    ..filter
+                }
+            )),
+            [1, 2, 5]
+        );
+        assert!(ids(index.search_with("OtherId", filter)).is_empty());
+        assert!(
+            ids(index.search_with(
+                "",
+                SearchFilter {
+                    control_type: Some("But"),
+                    ..filter
+                }
+            ))
+            .is_empty()
+        );
     }
 }
