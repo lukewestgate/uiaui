@@ -37,6 +37,21 @@ struct Data {
     disconnected: bool,
 }
 
+impl Data {
+    fn freshness(&self, mut cursor: Option<ElementId>) -> Freshness {
+        if self.disconnected {
+            return Freshness::Stale;
+        }
+        while let Some(id) = cursor {
+            if self.stale.contains(&id) {
+                return Freshness::Stale;
+            }
+            cursor = self.rows.get(&id).and_then(|row| row.parent);
+        }
+        Freshness::Indexed
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Index(Arc<RwLock<Data>>);
 
@@ -51,6 +66,11 @@ impl Index {
 
     pub fn element(&self, id: ElementId) -> Option<Arc<Element>> {
         self.0.read().unwrap().rows.get(&id).cloned()
+    }
+
+    pub fn entry(&self, id: ElementId) -> Option<(Arc<Element>, Freshness)> {
+        let data = self.0.read().unwrap();
+        Some((data.rows.get(&id)?.clone(), data.freshness(Some(id))))
     }
 
     pub fn children(&self, parent: Option<ElementId>) -> Results {
@@ -116,22 +136,7 @@ impl Index {
         let data = self.0.read().unwrap();
         data.rows
             .values()
-            .map(|row| {
-                let mut cursor = Some(row.id);
-                let mut stale = data.disconnected;
-                while let Some(id) = cursor.filter(|_| !stale) {
-                    stale = data.stale.contains(&id);
-                    cursor = data.rows.get(&id).and_then(|row| row.parent);
-                }
-                (
-                    Arc::clone(row),
-                    if stale {
-                        Freshness::Stale
-                    } else {
-                        Freshness::Indexed
-                    },
-                )
-            })
+            .map(|row| (Arc::clone(row), data.freshness(Some(row.id))))
             .collect()
     }
 

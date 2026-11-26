@@ -1,7 +1,7 @@
 use crate::platform::overlay::{self, Overlay};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
-use crate::{Diagnostics, Element, ElementId, Index, Results};
+use crate::{Diagnostics, Element, ElementId, Freshness, Index, Results};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -103,6 +103,10 @@ impl Session {
     }
     pub fn element(&self, id: ElementId) -> Option<Arc<Element>> {
         self.0.index.element(id)
+    }
+
+    pub fn entry(&self, id: ElementId) -> Option<(Arc<Element>, Freshness)> {
+        self.0.index.entry(id)
     }
 
     pub fn status(&self) -> Status {
@@ -705,11 +709,14 @@ impl Attached {
     fn events(&mut self, automation: &Automation, now: Instant) {
         let mut work = HashSet::new();
         let mut hints = 0;
+        let mut attempted_registration = false;
         for (&window, root) in &mut self.windows {
-            if now >= root.next_registration
+            if !attempted_registration
+                && now >= root.next_registration
                 && (root.subscription.is_none() || root.registration_failed)
                 && let Some(node) = self.nodes.get(&window)
             {
+                attempted_registration = true;
                 let subscription = root.subscription.get_or_insert_with(|| {
                     platform::Subscription::new(automation, node.ui.clone())
                 });
@@ -772,8 +779,10 @@ impl Attached {
     }
 
     fn begin(&self, automation: &Automation, branch: ElementId, priority: Priority) -> Res<Scan> {
+        let started = Instant::now();
         let index = &self.session.0.index;
         let (node, progressive) = if let Some(root) = self.windows.get(&branch) {
+            platform::check_window(self.session.target(), root.handle)?;
             let ui = automation.root(root.handle)?;
             let mut row = index
                 .element(branch)
@@ -816,7 +825,7 @@ impl Attached {
                 previous: None,
             }]),
             staged: BTreeMap::from([(branch, node)]),
-            started: Instant::now(),
+            started,
             priority,
         })
     }
@@ -828,6 +837,7 @@ impl Attached {
         priority: Priority,
     ) -> Res<Progress> {
         let started = self.scans.remove(&branch);
+        let mut processed = u64::from(started.is_none());
         let mut scan = match started {
             Some(scan) => scan,
             None => self.begin(automation, branch, priority)?,
@@ -842,7 +852,6 @@ impl Attached {
             });
         }
         let budget = Instant::now() + Duration::from_millis(8);
-        let mut processed = 0;
         for _ in 0..16 {
             let Some(cursor) = scan.queue.front_mut() else {
                 break;
@@ -1030,8 +1039,15 @@ impl Attached {
             patterns: Vec::new(),
         };
         if details {
-            result.properties = platform::more_details(&ui);
-            result.patterns = platform::patterns(&ui);
+            let extra = match automation.more_details(&ui) {
+                Ok(extra) => extra,
+                Err(error) => {
+                    self.invalidate(result.element.parent.unwrap_or(result.element.window));
+                    return Err(format!("Element {id} details unavailable: {error}"));
+                }
+            };
+            result.properties = extra.properties;
+            result.patterns = extra.patterns;
         }
         Ok(result)
     }
@@ -1051,6 +1067,7 @@ impl Attached {
                     return Err("The element identity changed.".into());
                 }
                 let root = self.windows.get(&row.window).ok_or("The window closed.")?;
+                platform::check_window(self.session.target(), root.handle)?;
                 let root_ui = automation.root(root.handle)?;
                 if !automation
                     .client
@@ -1104,5 +1121,59 @@ fn blank(id: ElementId, parent: Option<ElementId>, window: ElementId) -> Element
         control_type: None,
         discovered_at: SystemTime::now(),
         validated_at: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Scope;
+
+    #[test]
+    fn search_is_local_while_live_work_is_blocked_and_sessions_are_isolated() {
+        let (sender, receiver) = mpsc::channel();
+        let (entered, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = receiver.recv().unwrap(); // Attach.
+            let Command::Live(_, _, reply) = receiver.recv().unwrap() else {
+                panic!("Expected a live request.");
+            };
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+            let _ = reply.send(Err("Previous session".into()));
+        });
+        let mut backend = Backend {
+            sender,
+            next_request: AtomicU64::new(1),
+            session: None,
+            config: Config::default(),
+            overlay: Overlay::new().unwrap(),
+        };
+        let target = Target {
+            pid: 1,
+            label: "Test".into(),
+            scope: Scope::Window,
+            born: 0,
+            window: Some(1),
+        };
+        let first = backend.attach(target.clone()).unwrap();
+        let mut row = blank(1, None, 1);
+        row.name = Some("Save".into());
+        first.0.index.publish([row]);
+        let request = backend.inspect(1, false).unwrap();
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first.search("save").total, 1);
+        assert!(matches!(
+            request.reply.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let next = backend.attach(target).unwrap();
+        assert_ne!(request.session, next.id());
+        assert_eq!(first.status().connection, Connection::Detached);
+        assert_eq!(first.search("save").rows[0].1, Freshness::Stale);
+        assert_eq!(next.search("save").total, 0);
+        release.send(()).unwrap();
+        worker.join().unwrap();
     }
 }

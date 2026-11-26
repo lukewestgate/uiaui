@@ -1,0 +1,44 @@
+# UIA Inspector
+
+A Windows command-line shell for searching and inspecting the accessibility elements exposed by another app. The Rust library owns indexing, scheduling, inspection, and highlighting. The CLI formats results and manages the terminal session. A future desktop UI can use the same library.
+
+## Run on Windows
+
+Use a stable Rust toolchain for Windows and the Microsoft C++ Build Tools with the Windows SDK. From a terminal in this directory, run:
+
+```powershell
+cargo run --locked
+```
+
+Or build the standalone executable with `cargo build --locked --release` and run `target\release\uiaui.exe`.
+
+At the prompt, type:
+
+```text
+targets
+attach 2
+status
+search text editor
+inspect 17 --details
+highlight 17
+```
+
+Use a selector from your own `targets` output and an element ID from your search. Process selections follow the process's top-level windows. Window selections stay scoped to the chosen window. `children` lists indexed roots and `children <id>` lists indexed children. `more` pages through the last query's snapshot. Run the query again to pick up updates. `help` lists every command and `quit` exits.
+
+Live operations return a request number in an interactive terminal. Their replies arrive under that number while the prompt stays available. Up and Down recall commands from the current run. The shell also accepts one command per line on redirected stdin and waits up to 15 seconds for each live reply in that mode.
+
+## Coverage and freshness
+
+Search covers the exposed raw UI Automation tree of the selected target. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.
+
+Provider events normally trigger refreshes of the affected branch. Reconciliation covers changes that produce no usable events. Its default interval is 10–120 seconds per window. For faster feedback while debugging a provider, run:
+
+```powershell
+cargo run --locked -- --reconcile-min 2 --reconcile-max 10
+```
+
+Use `refresh` for the whole scope or `refresh <id>` for a branch. Use `diagnostics` to see first-result latency, initial coverage, local search and live request timings, event counts, and recent errors.
+
+## Verify
+
+Run `cargo test --locked` for focused unit tests. To smoke-test the native integration, attach to a running standard Windows app, find an element, inspect it, and highlight it. Change an exposed control in the target and search again to see the refreshed results. Close the target and check that `status` reports it unavailable and a new search labels the retained results stale.

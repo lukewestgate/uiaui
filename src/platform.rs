@@ -3,19 +3,20 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
 use uiautomation::core::UICacheRequest;
-use uiautomation::types::{Handle, UIProperty};
+use uiautomation::types::{ControlType, Handle, UIProperty};
+use uiautomation::variants::{Value, Variant};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
-use windows::Win32::Foundation::{CloseHandle, E_POINTER, FILETIME, HWND, LPARAM, STILL_ACTIVE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, STILL_ACTIVE};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_PROPERTY_ID};
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 
 mod events;
 pub(crate) mod overlay;
@@ -154,6 +155,17 @@ pub(crate) fn hwnd(handle: isize) -> HWND {
     HWND(handle as *mut c_void)
 }
 
+pub(crate) fn check_window(target: &Target, handle: isize) -> Result<(), String> {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd(handle), Some(&mut pid));
+    }
+    if pid != target.pid || process_info(pid, false).map(|(born, _)| born) != Some(target.born) {
+        return Err("The indexed window or process was replaced.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn live_bounds(
     node: &UIElement,
     handle: isize,
@@ -173,6 +185,7 @@ pub(crate) struct Automation {
     pub client: UIAutomation,
     pub walker: UITreeWalker,
     pub cache: UICacheRequest,
+    details: UICacheRequest,
     events: UICacheRequest,
     _com: Com,
 }
@@ -191,6 +204,82 @@ const INDEX_PROPERTIES: &[UIProperty] = &[
     UIProperty::RuntimeId,
 ];
 
+const DETAIL_PROPERTIES: &[(&str, UIA_PROPERTY_ID)] = &[
+    ("Class", UIA_ClassNamePropertyId),
+    ("Framework", UIA_FrameworkIdPropertyId),
+    ("Help text", UIA_HelpTextPropertyId),
+    ("Enabled", UIA_IsEnabledPropertyId),
+    ("Off-screen", UIA_IsOffscreenPropertyId),
+    ("Keyboard focusable", UIA_IsKeyboardFocusablePropertyId),
+];
+
+const PATTERNS: &[(&str, UIA_PROPERTY_ID)] = &[
+    ("Annotation", UIA_IsAnnotationPatternAvailablePropertyId),
+    (
+        "CustomNavigation",
+        UIA_IsCustomNavigationPatternAvailablePropertyId,
+    ),
+    ("Dock", UIA_IsDockPatternAvailablePropertyId),
+    ("Drag", UIA_IsDragPatternAvailablePropertyId),
+    ("DropTarget", UIA_IsDropTargetPatternAvailablePropertyId),
+    (
+        "ExpandCollapse",
+        UIA_IsExpandCollapsePatternAvailablePropertyId,
+    ),
+    ("Grid", UIA_IsGridPatternAvailablePropertyId),
+    ("GridItem", UIA_IsGridItemPatternAvailablePropertyId),
+    ("Invoke", UIA_IsInvokePatternAvailablePropertyId),
+    (
+        "ItemContainer",
+        UIA_IsItemContainerPatternAvailablePropertyId,
+    ),
+    (
+        "LegacyIAccessible",
+        UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+    ),
+    ("MultipleView", UIA_IsMultipleViewPatternAvailablePropertyId),
+    ("ObjectModel", UIA_IsObjectModelPatternAvailablePropertyId),
+    ("RangeValue", UIA_IsRangeValuePatternAvailablePropertyId),
+    ("Scroll", UIA_IsScrollPatternAvailablePropertyId),
+    ("ScrollItem", UIA_IsScrollItemPatternAvailablePropertyId),
+    ("Selection", UIA_IsSelectionPatternAvailablePropertyId),
+    (
+        "SelectionItem",
+        UIA_IsSelectionItemPatternAvailablePropertyId,
+    ),
+    ("Selection2", UIA_IsSelectionPattern2AvailablePropertyId),
+    ("Spreadsheet", UIA_IsSpreadsheetPatternAvailablePropertyId),
+    (
+        "SpreadsheetItem",
+        UIA_IsSpreadsheetItemPatternAvailablePropertyId,
+    ),
+    ("Styles", UIA_IsStylesPatternAvailablePropertyId),
+    (
+        "SynchronizedInput",
+        UIA_IsSynchronizedInputPatternAvailablePropertyId,
+    ),
+    ("Table", UIA_IsTablePatternAvailablePropertyId),
+    ("TableItem", UIA_IsTableItemPatternAvailablePropertyId),
+    ("Text", UIA_IsTextPatternAvailablePropertyId),
+    ("TextChild", UIA_IsTextChildPatternAvailablePropertyId),
+    ("TextEdit", UIA_IsTextEditPatternAvailablePropertyId),
+    ("Text2", UIA_IsTextPattern2AvailablePropertyId),
+    ("Toggle", UIA_IsTogglePatternAvailablePropertyId),
+    ("Transform", UIA_IsTransformPatternAvailablePropertyId),
+    ("Transform2", UIA_IsTransformPattern2AvailablePropertyId),
+    ("Value", UIA_IsValuePatternAvailablePropertyId),
+    (
+        "VirtualizedItem",
+        UIA_IsVirtualizedItemPatternAvailablePropertyId,
+    ),
+    ("Window", UIA_IsWindowPatternAvailablePropertyId),
+];
+
+pub(crate) struct Details {
+    pub properties: Vec<(&'static str, Option<String>)>,
+    pub patterns: Vec<String>,
+}
+
 impl Automation {
     pub fn new() -> Result<Self, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -207,10 +296,19 @@ impl Automation {
             cache.add_property(*property).map_err(ui_error)?;
         }
         let events = events::event_cache(&client)?;
+        let details = client.create_cache_request().map_err(ui_error)?;
+        details
+            .set_tree_filter(client.create_true_condition().map_err(ui_error)?)
+            .map_err(ui_error)?;
+        let raw: &IUIAutomationCacheRequest = details.as_ref();
+        for &(_, property) in DETAIL_PROPERTIES.iter().chain(PATTERNS) {
+            unsafe { raw.AddProperty(property) }.map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             client,
             walker,
             cache,
+            details,
             events,
             _com: com,
         })
@@ -223,19 +321,53 @@ impl Automation {
     }
 
     pub fn next(&self, element: &UIElement, sibling: bool) -> Result<Option<UIElement>, String> {
-        let result = if sibling {
-            self.walker
-                .get_next_sibling_build_cache(element, &self.cache)
+        let walker: &IUIAutomationTreeWalker = self.walker.as_ref();
+        let element: &IUIAutomationElement = element.as_ref();
+        let cache: &IUIAutomationCacheRequest = self.cache.as_ref();
+        let vtable = walker.vtable();
+        let next = if sibling {
+            vtable.GetNextSiblingElementBuildCache
         } else {
-            self.walker
-                .get_first_child_build_cache(element, &self.cache)
+            vtable.GetFirstChildElementBuildCache
         };
-        match result {
-            Ok(node) => Ok(Some(node)),
-            // windows-rs reports a successful COM call returning a null interface as E_POINTER.
-            Err(error) if error.result() == Some(E_POINTER) => Ok(None),
-            Err(error) => Err(ui_error(error)),
+        // A null element with a successful HRESULT is the end of this sibling list.
+        let mut found = std::ptr::null_mut();
+        unsafe {
+            next(
+                walker.as_raw(),
+                element.as_raw(),
+                cache.as_raw(),
+                &mut found,
+            )
         }
+        .ok()
+        .map_err(|error| format!("Walking the UIA tree: {error}"))?;
+        Ok((!found.is_null()).then(|| unsafe { IUIAutomationElement::from_raw(found) }.into()))
+    }
+
+    pub fn more_details(&self, node: &UIElement) -> Result<Details, String> {
+        let node = node.build_updated_cache(&self.details).map_err(ui_error)?;
+        let properties = DETAIL_PROPERTIES
+            .iter()
+            .map(|&(label, property)| {
+                let value = match cached_value(&node, property)? {
+                    Value::STRING(value) => Some(value),
+                    Value::BOOL(value) => Some(value.to_string()),
+                    _ => None,
+                };
+                Ok((label, value))
+            })
+            .collect::<Result<_, String>>()?;
+        let mut patterns = Vec::new();
+        for &(name, property) in PATTERNS {
+            if matches!(cached_value(&node, property)?, Value::BOOL(true)) {
+                patterns.push(name.to_owned());
+            }
+        }
+        Ok(Details {
+            properties,
+            patterns,
+        })
     }
 }
 
@@ -243,75 +375,28 @@ pub(crate) fn ui_error(error: uiautomation::errors::Error) -> String {
     format!("{} (0x{:08X})", error, error.code() as u32)
 }
 
-fn cached_property(node: &UIElement, property: UIProperty) -> Result<Option<String>, String> {
+fn cached_value(node: &UIElement, property: UIA_PROPERTY_ID) -> Result<Value, String> {
     let raw: &IUIAutomationElement = node.as_ref();
-    let value = unsafe { raw.GetCachedPropertyValueEx(UIA_PROPERTY_ID(property as i32), true) }
-        .map(uiautomation::variants::Variant::from)
+    let value = unsafe { raw.GetCachedPropertyValueEx(property, true) }
+        .map(Variant::from)
         .map_err(|e| e.to_string())?;
-    Ok(value.is_string().then(|| value.to_string()))
+    value.get_value().map_err(ui_error)
 }
 
 pub(crate) fn read_core(node: &UIElement, row: &mut Element) -> Result<(), String> {
-    row.name = cached_property(node, UIProperty::Name)?;
-    row.automation_id = cached_property(node, UIProperty::AutomationId)?;
-    row.control_type = node
-        .get_cached_control_type()
-        .ok()
-        .map(|kind| format!("{kind:?}"));
+    row.name = match cached_value(node, UIA_NamePropertyId)? {
+        Value::STRING(value) => Some(value),
+        _ => None,
+    };
+    row.automation_id = match cached_value(node, UIA_AutomationIdPropertyId)? {
+        Value::STRING(value) => Some(value),
+        _ => None,
+    };
+    row.control_type = match cached_value(node, UIA_ControlTypePropertyId)? {
+        Value::I4(value) => ControlType::try_from(value)
+            .ok()
+            .map(|kind| format!("{kind:?}")),
+        _ => None,
+    };
     Ok(())
-}
-
-pub(crate) fn more_details(node: &UIElement) -> Vec<(&'static str, Option<String>)> {
-    let properties = [
-        ("Class", UIProperty::ClassName),
-        ("Framework", UIProperty::FrameworkId),
-        ("Help text", UIProperty::HelpText),
-        ("Enabled", UIProperty::IsEnabled),
-        ("Off-screen", UIProperty::IsOffscreen),
-        ("Keyboard focusable", UIProperty::IsKeyboardFocusable),
-    ];
-    let raw: &IUIAutomationElement = node.as_ref();
-    properties
-        .into_iter()
-        .map(|(name, property)| {
-            let value =
-                unsafe { raw.GetCurrentPropertyValueEx(UIA_PROPERTY_ID(property as i32), true) }
-                    .ok()
-                    .map(uiautomation::variants::Variant::from)
-                    .filter(|value| value.is_string() || value.get_type().0 == 11)
-                    .map(|value| value.to_string());
-            (name, value)
-        })
-        .collect()
-}
-
-pub(crate) fn patterns(node: &UIElement) -> Vec<String> {
-    use windows::Win32::UI::Accessibility::*;
-    let known = [
-        ("Invoke", UIA_InvokePatternId),
-        ("Selection", UIA_SelectionPatternId),
-        ("Value", UIA_ValuePatternId),
-        ("RangeValue", UIA_RangeValuePatternId),
-        ("Scroll", UIA_ScrollPatternId),
-        ("ExpandCollapse", UIA_ExpandCollapsePatternId),
-        ("Grid", UIA_GridPatternId),
-        ("GridItem", UIA_GridItemPatternId),
-        ("Window", UIA_WindowPatternId),
-        ("SelectionItem", UIA_SelectionItemPatternId),
-        ("Text", UIA_TextPatternId),
-        ("Toggle", UIA_TogglePatternId),
-        ("Transform", UIA_TransformPatternId),
-        ("ScrollItem", UIA_ScrollItemPatternId),
-        ("ItemContainer", UIA_ItemContainerPatternId),
-        ("VirtualizedItem", UIA_VirtualizedItemPatternId),
-    ];
-    let raw: &IUIAutomationElement = node.as_ref();
-    known
-        .into_iter()
-        .filter_map(|(name, id)| {
-            unsafe { raw.GetCurrentPattern(id) }
-                .ok()
-                .map(|_| name.to_owned())
-        })
-        .collect()
 }

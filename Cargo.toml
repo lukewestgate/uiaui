@@ -7,6 +7,7 @@ edition = "2024"
 nucleo-matcher = "0.3.1"
 
 [target.'cfg(windows)'.dependencies]
+rustyline = { version = "19.0.0", default-features = false }
 uiautomation = { version = "0.25.3", default-features = false, features = ["event", "input"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
