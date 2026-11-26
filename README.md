@@ -41,6 +41,8 @@ dump --name "Settings window" --exact > settings.txt
 
 Quote filter values that contain spaces. Use `search -- --literal` to search for text that starts with `--`.
 
+Shortcuts are case-insensitive. Use `s` for search, `h` for highlight, `i` for inspect, `c` for children, `d` for dump, `r` for refresh, and `m` for more. Use `t` for targets, `a` for attach, `dt` for detach, `st` for status, `diag` for diagnostics, `?` for help, and `q` for quit. For example, `h --aid SaveButton --exact` works like the full highlight command.
+
 `inspect <id> --details` reads the selected element's exposed UIA properties, including bounds, IDs, accessibility metadata, and readable pattern values. It lists supported patterns separately. The properties available depend on the target's UIA provider.
 
 `dump` prints the full indexed tree and `dump <id>` prints just that subtree. `children` lists indexed roots and `children <id>` shows one level beneath an element. `more` pages through the last search or children listing. Run the command again to pick up updates. `help` lists every command and `quit` exits.

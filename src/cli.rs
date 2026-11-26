@@ -16,23 +16,23 @@ use uiaui::{
 const PAGE_SIZE: usize = 20;
 const TREE_INDENT: &str = "  ";
 const HELP: &str = "\
-targets                  List processes and their windows
-attach <number>          Attach to a target from the latest list
-detach                   End the current session
-search [text] [filters]  Search indexed Names and AutomationIds
-more                     Show the next page of results
-children [selector]      Show indexed roots or an element's children
-dump [selector]          Print the indexed tree or an element's subtree
-inspect <selector> [--details]  Read live properties and supported patterns
-highlight <selector>     Highlight all matching elements for two seconds
-refresh [selector]       Queue a refresh of the scope or a branch
-status                   Show coverage and freshness
-diagnostics              Show timings, events, and recent errors
+targets, t                        List processes and their windows
+attach, a <number>                Attach to a target from the latest list
+detach, dt                        End the current session
+search, s [text] [filters]        Search indexed Names and AutomationIds
+more, m                           Show the next page of results
+children, c [selector]            Show indexed roots or an element's children
+dump, d [selector]                Print the indexed tree or an element's subtree
+inspect, i <selector> [--details] Read live properties and supported patterns
+highlight, h <selector>           Highlight all matching elements for two seconds
+refresh, r [selector]             Queue a refresh of the scope or a branch
+status, st                        Show coverage and freshness
+diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
-<command> > <file>       Write formatted output to a UTF-8 file
-help                     Show commands
-quit                     Exit the inspector";
+<command> > <file>                Write formatted output to a UTF-8 file
+help, ?                           Show commands
+quit, q, exit                     Exit the inspector";
 
 type Res<T> = Result<T, String>;
 
@@ -157,7 +157,25 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
     let bad_args = || format!("Invalid arguments for {verb}.");
-    let command = match verb.to_ascii_lowercase().as_str() {
+    let lower = verb.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "t" => "targets",
+        "a" => "attach",
+        "dt" => "detach",
+        "s" => "search",
+        "m" => "more",
+        "c" => "children",
+        "d" => "dump",
+        "i" => "inspect",
+        "h" => "highlight",
+        "r" => "refresh",
+        "st" => "status",
+        "diag" => "diagnostics",
+        "?" => "help",
+        "q" | "exit" => "quit",
+        _ => &lower,
+    };
+    let command = match canonical {
         "targets" if rest.is_empty() => Command::Targets,
         "attach" => Command::Attach(
             rest.parse::<usize>()
@@ -198,7 +216,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
-        "quit" | "exit" if rest.is_empty() => Command::Quit,
+        "quit" if rest.is_empty() => Command::Quit,
         _ => return Err("Unknown command or extra arguments.".into()),
     };
     Ok(Some(command))
@@ -1045,6 +1063,38 @@ mod tests {
         assert!(can_select(1, false));
         assert!(!can_select(2, false));
         assert!(can_select(2, true));
+    }
+
+    #[test]
+    fn aliases_use_the_same_parser_for_filters_and_redirection() {
+        for (short, full) in [
+            ("t", "targets"),
+            ("a 3", "attach 3"),
+            ("dt", "detach"),
+            (
+                "s text editor --type Edit",
+                "search text editor --type Edit",
+            ),
+            ("m", "more"),
+            ("c 2", "children 2"),
+            ("d --name Settings", "dump --name Settings"),
+            ("i 4 --details", "inspect 4 --details"),
+            ("H --aid Save --exact", "highlight --aid Save --exact"),
+            ("r --type Button", "refresh --type Button"),
+            ("ST", "status"),
+            ("diag", "diagnostics"),
+            ("?", "help"),
+            ("q", "quit"),
+            ("exit", "quit"),
+        ] {
+            assert_eq!(parse(short), parse(full), "{short}");
+            assert!(parse(short).is_ok(), "{short}");
+        }
+        let (short, path) =
+            split_redirection(r#"h --name "Save All" > "result file.txt""#).unwrap();
+        assert_eq!(parse(short), parse(r#"highlight --name "Save All""#));
+        assert_eq!(path, Some(Path::new("result file.txt")));
+        assert_eq!(parse("h --aid"), parse("highlight --aid"));
     }
 
     #[test]
