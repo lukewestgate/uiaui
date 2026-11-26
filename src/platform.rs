@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 mod events;
+pub(crate) mod overlay;
 pub(crate) use events::{Subscription, cached_runtime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +152,21 @@ pub(crate) fn targets() -> Result<Vec<Target>, String> {
 
 pub(crate) fn hwnd(handle: isize) -> HWND {
     HWND(handle as *mut c_void)
+}
+
+pub(crate) fn live_bounds(
+    node: &UIElement,
+    handle: isize,
+) -> Result<windows::Win32::Foundation::RECT, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    if node.is_offscreen().map_err(ui_error)?
+        || unsafe { IsIconic(hwnd(handle)).as_bool() || !IsWindowVisible(hwnd(handle)).as_bool() }
+    {
+        return Err("The element is off-screen.".into());
+    }
+    node.get_bounding_rectangle()
+        .map(Into::into)
+        .map_err(ui_error)
 }
 
 pub(crate) struct Automation {

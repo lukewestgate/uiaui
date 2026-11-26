@@ -1,3 +1,4 @@
+use crate::platform::overlay::{self, Overlay};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
 use crate::{Diagnostics, Element, ElementId, Index, Results};
@@ -57,6 +58,7 @@ pub struct Inspection {
 pub enum LiveReply {
     Inspection(Inspection),
     RefreshQueued,
+    Highlighted(Duration),
 }
 
 pub struct Request {
@@ -121,8 +123,11 @@ impl Session {
         if let Some(error) = &error {
             self.error(error.clone());
         }
-        self.0.index.disconnect();
         let mut status = self.0.status.lock().unwrap();
+        if status.connection == Connection::Detached {
+            return;
+        }
+        self.0.index.disconnect();
         status.connection = state;
         status.partial = true;
         status.pending = 0;
@@ -133,6 +138,7 @@ impl Session {
 enum Operation {
     Inspect(ElementId, bool),
     Refresh(Option<ElementId>),
+    Highlight(ElementId, u64),
 }
 
 enum Command {
@@ -147,6 +153,7 @@ pub struct Backend {
     next_request: AtomicU64,
     session: Option<Session>,
     config: Config,
+    overlay: Overlay,
 }
 
 impl Backend {
@@ -162,15 +169,18 @@ impl Backend {
             return Err("Reconciliation requires 0 < minimum ≤ maximum ≤ 24 hours.".into());
         }
         let (sender, receiver) = mpsc::channel();
+        let overlay = Overlay::new()?;
+        let renderer = overlay.clone();
         thread::Builder::new()
             .name("uia-mta".into())
-            .spawn(move || run(receiver))
+            .spawn(move || run(receiver, &renderer))
             .map_err(|error| format!("Starting UIA worker: {error}"))?;
         Ok(Self {
             sender,
             next_request: AtomicU64::new(1),
             session: None,
             config,
+            overlay,
         })
     }
 
@@ -182,6 +192,7 @@ impl Backend {
     }
 
     pub fn attach(&mut self, target: Target) -> Res<Session> {
+        self.overlay.clear();
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
         }
@@ -207,6 +218,7 @@ impl Backend {
     }
 
     pub fn detach(&mut self) -> Res<()> {
+        self.overlay.clear();
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
         }
@@ -214,11 +226,21 @@ impl Backend {
     }
 
     pub fn inspect(&self, id: ElementId, details: bool) -> Res<Request> {
+        self.overlay.clear();
         self.request(Operation::Inspect(id, details))
     }
 
     pub fn refresh(&self, id: Option<ElementId>) -> Res<Request> {
         self.request(Operation::Refresh(id))
+    }
+
+    pub fn highlight(&self, id: ElementId) -> Res<Request> {
+        let generation = self.overlay.clear();
+        self.request(Operation::Highlight(id, generation))
+    }
+
+    pub fn clear_highlight(&self) {
+        self.overlay.clear();
     }
 
     fn request(&self, operation: Operation) -> Res<Request> {
@@ -238,6 +260,7 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.overlay.clear();
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
         }
@@ -295,9 +318,11 @@ struct Attached {
     failures: BTreeMap<ElementId, (u32, String)>,
     repeat: HashSet<ElementId>,
     next_poll: Instant,
+    overlay: Overlay,
+    highlighted: Option<(ElementId, u64)>,
 }
 
-fn run(receiver: mpsc::Receiver<Command>) {
+fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
     // Drop Attached (COM elements) before Automation (the COM apartment).
     let automation = Automation::new();
     let mut active: Option<Attached> = None;
@@ -310,7 +335,7 @@ fn run(receiver: mpsc::Receiver<Command>) {
             Err(mpsc::TryRecvError::Empty) => None,
         };
         if let Some(command) = command {
-            if !handle(command, &automation, &mut active) {
+            if !handle(command, &automation, &mut active, overlay) {
                 break;
             }
             if !turns.is_multiple_of(8) {
@@ -320,7 +345,10 @@ fn run(receiver: mpsc::Receiver<Command>) {
         }
         turns = turns.wrapping_add(1);
         if let (Ok(automation), Some(attached)) = (&automation, &mut active) {
-            if attached.session.status().connection == Connection::Detached {
+            if matches!(
+                attached.session.status().connection,
+                Connection::Detached | Connection::Unavailable
+            ) {
                 active = None;
                 continue;
             }
@@ -329,7 +357,7 @@ fn run(receiver: mpsc::Receiver<Command>) {
                 continue;
             }
         }
-        if command_is_closed(&receiver, &automation, &mut active) {
+        if command_is_closed(&receiver, &automation, &mut active, overlay) {
             break;
         }
     }
@@ -339,19 +367,25 @@ fn command_is_closed(
     receiver: &mpsc::Receiver<Command>,
     automation: &Res<Automation>,
     active: &mut Option<Attached>,
+    overlay: &Overlay,
 ) -> bool {
     match receiver.recv_timeout(Duration::from_millis(60)) {
-        Ok(command) => !handle(command, automation, active),
+        Ok(command) => !handle(command, automation, active, overlay),
         Err(mpsc::RecvTimeoutError::Disconnected) => true,
         Err(mpsc::RecvTimeoutError::Timeout) => false,
     }
 }
 
-fn handle(command: Command, automation: &Res<Automation>, active: &mut Option<Attached>) -> bool {
+fn handle(
+    command: Command,
+    automation: &Res<Automation>,
+    active: &mut Option<Attached>,
+    overlay: &Overlay,
+) -> bool {
     match command {
         Command::Attach(session) => {
             if automation.is_ok() {
-                *active = Some(Attached::new(session));
+                *active = Some(Attached::new(session, overlay.clone()));
             } else if let Err(error) = automation {
                 session.close(Connection::Unavailable, Some(error.clone()));
             }
@@ -394,7 +428,7 @@ fn handle(command: Command, automation: &Res<Automation>, active: &mut Option<At
 }
 
 impl Attached {
-    fn new(session: Session) -> Self {
+    fn new(session: Session, overlay: Overlay) -> Self {
         Self {
             session,
             next_id: 1,
@@ -407,6 +441,8 @@ impl Attached {
             failures: BTreeMap::new(),
             repeat: HashSet::new(),
             next_poll: Instant::now(),
+            overlay,
+            highlighted: None,
         }
     }
 
@@ -524,6 +560,9 @@ impl Attached {
     }
 
     fn remove_node(&mut self, id: ElementId) {
+        if self.highlighted.is_some_and(|(element, _)| element == id) {
+            self.clear_highlight();
+        }
         self.jobs.remove(id);
         self.scans.remove(&id);
         self.failures.remove(&id);
@@ -927,6 +966,14 @@ impl Attached {
             Operation::Inspect(id, details) => self
                 .inspect(automation, id, details)
                 .map(LiveReply::Inspection),
+            Operation::Highlight(id, generation) => {
+                let (ui, row) = self.revalidate(automation, id)?;
+                let handle = self.windows[&row.window].handle;
+                let bounds = platform::live_bounds(&ui, handle)?;
+                self.overlay.show(bounds, generation)?;
+                self.highlighted = Some((id, generation));
+                Ok(LiveReply::Highlighted(overlay::VISIBLE_FOR))
+            }
             Operation::Refresh(branch) => {
                 let branches = match branch {
                     Some(id) if self.nodes.contains_key(&id) => vec![id],
@@ -947,11 +994,23 @@ impl Attached {
     }
 
     fn invalidate_after(&mut self, id: ElementId, ready: Instant) {
+        if self
+            .highlighted
+            .is_some_and(|(element, _)| self.contains(id, element))
+        {
+            self.clear_highlight();
+        }
         self.session.0.index.mark_stale(id);
         if self.scans.contains_key(&id) {
             self.repeat.insert(id);
         }
         self.jobs.schedule(id, Priority::Dirty, ready);
+    }
+
+    fn clear_highlight(&mut self) {
+        if let Some((_, generation)) = self.highlighted.take() {
+            self.overlay.clear_if_current(generation);
+        }
     }
 
     fn inspect(
@@ -1026,6 +1085,12 @@ impl Attached {
         self.nodes.get_mut(&id).unwrap().row = row.clone();
         self.session.0.index.publish([row.clone()]);
         Ok((ui, row))
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.clear_highlight();
     }
 }
 
