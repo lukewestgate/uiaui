@@ -39,7 +39,9 @@ h1, h2, h3, p, dl, dd, ul { margin: 0; }
     --accent: LinkText; --accent-bg: Highlight; --on-accent: HighlightText;
     --success: CanvasText; --warning: CanvasText; --error: CanvasText;
   }
-  .app .active, .app .active .quiet { color: HighlightText; }
+  .app .active { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .app .active :is(.quiet, code, .type-chip, .target-name, .node-glyph) { color: HighlightText; }
+  .app .active :is(.app-glyph, .result-symbol, .badge) { background: Canvas; color: CanvasText; border-color: CanvasText; }
   .app :focus-visible { outline: 2px solid Highlight; }
 }
 .app[data-motion="reduced"] *, .app[data-motion="reduced"] *::after { scroll-behavior: auto !important; transition: none !important; }
