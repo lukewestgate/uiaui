@@ -2,6 +2,7 @@ use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -25,6 +26,7 @@ highlight <id>           Highlight current bounds for two seconds
 refresh [id]             Queue a refresh of the scope or a branch
 status                   Show coverage and freshness
 diagnostics              Show timings, events, and recent errors
+<command> > <file>       Write formatted output to a UTF-8 file
 help                     Show commands
 quit                     Exit the inspector";
 
@@ -65,7 +67,11 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
                 .ok_or_else(bad_args)?,
         ),
         "detach" if rest.is_empty() => Command::Detach,
-        "search" => Command::Search(rest),
+        "search" => Command::Search(
+            rest.strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(rest),
+        ),
         "more" if rest.is_empty() => Command::More,
         "children" => Command::Children(optional_id(rest)?),
         "dump" => Command::Dump(optional_id(rest)?),
@@ -104,6 +110,43 @@ fn optional_id(value: &str) -> Res<Option<ElementId>> {
     } else {
         element_id(value).map(Some)
     }
+}
+
+fn split_redirection(line: &str) -> Res<(&str, Option<&Path>)> {
+    let mut quoted = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '>' if !quoted => {
+                let command = line[..index].trim();
+                if command.is_empty() {
+                    return Err("Expected a command before >.".into());
+                }
+                let destination = line[index + 1..].trim();
+                let path = if let Some(quoted_path) = destination.strip_prefix('"') {
+                    quoted_path
+                        .strip_suffix('"')
+                        .ok_or("Close the quotes around the output path.")?
+                } else {
+                    if destination.contains(char::is_whitespace) {
+                        return Err("Quote output paths that contain spaces.".into());
+                    }
+                    destination
+                };
+                if path.is_empty() || path.contains(['"', '<', '>']) {
+                    return Err("Use > followed by one output file path.".into());
+                }
+                return Ok((command, Some(Path::new(path))));
+            }
+            _ => {}
+        }
+    }
+    Ok((line, None))
+}
+
+fn save_output(path: &Path, text: &str) -> Res<()> {
+    std::fs::write(path, format!("{text}\n"))
+        .map_err(|error| format!("Could not write {:?}: {error}", path.display()))
 }
 
 struct Page {
@@ -493,9 +536,9 @@ fn diagnostics_text(session: &Session) -> String {
     output
 }
 
-fn live_text(id: u64, response: Res<LiveReply>) -> String {
+fn live_text(id: u64, response: LiveReply) -> String {
     match response {
-        Ok(LiveReply::Inspection(inspection)) => {
+        LiveReply::Inspection(inspection) => {
             let element = inspection.element;
             let mut output = format!("#{id} Live inspection · element [#{}]\n", element.id);
             for (label, value) in [
@@ -518,30 +561,45 @@ fn live_text(id: u64, response: Res<LiveReply>) -> String {
             }
             output
         }
-        Ok(LiveReply::RefreshQueued) => format!("#{id} Refresh queued."),
-        Ok(LiveReply::Highlighted(duration)) => {
+        LiveReply::RefreshQueued => format!("#{id} Refresh queued."),
+        LiveReply::Highlighted(duration) => {
             format!("#{id} Highlighted for {} seconds.", duration.as_secs())
         }
-        Err(error) => format!("#{id} {}", safe(&error)),
     }
+}
+
+fn live_output(id: u64, response: Res<LiveReply>, path: Option<&Path>) -> Res<Option<String>> {
+    let reply = response.map_err(|error| format!("#{id} {}", safe(&error)))?;
+    let text = live_text(id, reply);
+    if let Some(path) = path {
+        save_output(path, &text).map_err(|error| format!("#{id} {error}"))?;
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+struct PendingReply {
+    request: Request,
+    path: Option<PathBuf>,
 }
 
 fn reporter(
     mut printer: impl ExternalPrinter + Send + 'static,
     current: Arc<AtomicU64>,
-) -> Res<mpsc::Sender<Request>> {
-    let (sender, receiver) = mpsc::channel::<Request>();
+) -> Res<mpsc::Sender<PendingReply>> {
+    let (sender, receiver) = mpsc::channel::<PendingReply>();
     thread::Builder::new()
         .name("uia-cli-replies".into())
         .spawn(move || {
-            let mut pending = Vec::<Request>::new();
+            let mut pending = Vec::new();
             loop {
                 match receiver.recv_timeout(Duration::from_millis(25)) {
                     Ok(request) => pending.push(request),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                pending.retain(|request| {
+                pending.retain(|PendingReply { request, path }| {
                     if request.session != current.load(Ordering::Acquire) {
                         return false;
                     }
@@ -553,7 +611,21 @@ fn reporter(
                         }
                     };
                     if request.session == current.load(Ordering::Acquire) {
-                        let _ = printer.print(format!("{}\n", live_text(request.id, reply)));
+                        let output = match live_output(request.id, reply, path.as_deref()) {
+                            Ok(text) => text.or_else(|| {
+                                path.as_ref().map(|path| {
+                                    format!(
+                                        "#{} Saved to {}.",
+                                        request.id,
+                                        safe(&path.display().to_string())
+                                    )
+                                })
+                            }),
+                            Err(error) => Some(safe(&error)),
+                        };
+                        if let Some(output) = output {
+                            let _ = printer.print(format!("{output}\n"));
+                        }
                     }
                     false
                 });
@@ -563,15 +635,43 @@ fn reporter(
     Ok(sender)
 }
 
-fn handle_line(shell: &mut Shell, line: &str, reporter: Option<&mpsc::Sender<Request>>) -> bool {
-    match parse(line).and_then(|cmd| cmd.map(|cmd| shell.command(cmd)).transpose()) {
+fn handle_line(
+    shell: &mut Shell,
+    line: &str,
+    reporter: Option<&mpsc::Sender<PendingReply>>,
+) -> bool {
+    let (command, path) = match split_redirection(line) {
+        Ok(parts) => parts,
+        Err(error) => {
+            eprintln!("{error}");
+            return true;
+        }
+    };
+    match parse(command).and_then(|cmd| cmd.map(|cmd| shell.command(cmd)).transpose()) {
+        Ok(Some(Outcome::Quit)) if path.is_some() => {
+            eprintln!("The quit command has no output to redirect.")
+        }
         Ok(Some(Outcome::Quit)) => return false,
-        Ok(Some(Outcome::Text(output))) => println!("{output}"),
+        Ok(Some(Outcome::Text(output))) => {
+            if let Some(path) = path {
+                if let Err(error) = save_output(path, &output) {
+                    eprintln!("{}", safe(&error));
+                }
+            } else {
+                println!("{output}");
+            }
+        }
         Ok(Some(Outcome::Live(request))) => {
             let id = request.id;
             if let Some(reporter) = reporter {
                 println!("#{id} Pending…");
-                if reporter.send(request).is_err() {
+                if reporter
+                    .send(PendingReply {
+                        request,
+                        path: path.map(Path::to_path_buf),
+                    })
+                    .is_err()
+                {
                     eprintln!("The reply reporter stopped.");
                 }
             } else {
@@ -585,7 +685,12 @@ fn handle_line(shell: &mut Shell, line: &str, reporter: Option<&mpsc::Sender<Req
                         }
                         .into())
                     });
-                println!("{}", live_text(id, response));
+                match live_output(id, response, path) {
+                    Ok(Some(text)) => println!("{text}"),
+                    Ok(None) => {}
+                    Err(error) if path.is_none() => println!("{}", safe(&error)),
+                    Err(error) => eprintln!("{}", safe(&error)),
+                }
             }
         }
         Ok(None) => {}
@@ -678,6 +783,32 @@ mod tests {
         assert!(parse("refresh 0").is_err());
         assert!(parse("inspect 42 --details extra").is_err());
         assert!(parse("attach 2 extra").is_err());
+    }
+
+    #[test]
+    fn parses_redirection_with_quoted_paths_and_search_text() {
+        let (command, path) =
+            split_redirection(r#"search "Score > 50" > "results folder\search.txt""#).unwrap();
+        assert_eq!(parse(command), Ok(Some(Command::Search("Score > 50"))));
+        assert_eq!(path, Some(Path::new(r"results folder\search.txt")));
+        assert_eq!(
+            split_redirection("dump>tree.txt"),
+            Ok(("dump", Some(Path::new("tree.txt")))),
+        );
+        assert_eq!(
+            split_redirection(r#"search "Score > 50""#),
+            Ok((r#"search "Score > 50""#, None)),
+        );
+        for line in [
+            "> out.txt",
+            "dump >",
+            "dump >> out.txt",
+            "dump > a > b",
+            "dump > a b",
+            "dump > \"open",
+        ] {
+            assert!(split_redirection(line).is_err(), "{line}");
+        }
     }
 
     #[test]

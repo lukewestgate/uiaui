@@ -30,6 +30,17 @@ Use a selector from your own `targets` output and the number from an element's `
 
 Live operations return a request number in an interactive terminal. Their replies arrive under that number while the prompt stays available. Up and Down recall commands from the current run. The shell also accepts one command per line on redirected stdin and waits up to 15 seconds for each live reply in that mode.
 
+Use `>` at the inspector prompt to save the formatted output as UTF-8 text. Quote paths that contain spaces. A successful write replaces the file. Live commands save their output when the reply arrives.
+
+```text
+dump > tree.txt
+search text editor > "search results.txt"
+more > "search page 2.txt"
+inspect 17 --details > element.txt
+```
+
+Search and `more` save one page per command. Use `dump` for the entire indexed tree.
+
 ## Coverage and freshness
 
 Search covers the exposed raw UI Automation tree of the selected target. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.
