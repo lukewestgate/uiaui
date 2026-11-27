@@ -128,8 +128,8 @@ impl Input {
 }
 
 impl PickerInput {
-    pub fn start(key: Option<u8>) -> Result<Self, String> {
-        let state = Arc::new(Mutex::new(Input {
+    fn new(key: Option<u8>) -> Self {
+        Self(Arc::new(Mutex::new(Input {
             mode: PickerMode::Off,
             key,
             generation: 0,
@@ -138,8 +138,12 @@ impl PickerInput {
             cancelled: false,
             swallow_click_up: false,
             swallow_escape_up: false,
-        }));
-        let weak = Arc::downgrade(&state);
+        })))
+    }
+
+    pub fn start(key: Option<u8>) -> Result<Self, String> {
+        let input = Self::new(key);
+        let weak = Arc::downgrade(&input.0);
         let (ready, result) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("uia-picker-input".into())
@@ -148,7 +152,7 @@ impl PickerInput {
         result
             .recv()
             .map_err(|_| "Picker input stopped.".to_owned())??;
-        Ok(Self(state))
+        Ok(input)
     }
 
     pub fn set_mode(&self, mode: PickerMode) {

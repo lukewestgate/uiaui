@@ -28,8 +28,12 @@ impl Picker {
     pub const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
     pub fn start(key: Option<u8>) -> Result<Self, String> {
-        Ok(Self {
-            input: PickerInput::start(key)?,
+        Ok(Self::with_input(PickerInput::start(key)?))
+    }
+
+    fn with_input(input: PickerInput) -> Self {
+        Self {
+            input,
             generation: 0,
             elements: ElementPicker {
                 lookup: None,
@@ -37,7 +41,7 @@ impl Picker {
                 next_lookup: Instant::now(),
             },
             preview: None,
-        })
+        }
     }
 
     pub fn set_mode(&mut self, backend: &Backend, mode: PickerMode) {
@@ -52,6 +56,10 @@ impl Picker {
 
     pub fn poll(&mut self, backend: &mut Backend) -> Option<PickerEvent> {
         let sample = self.input.sample();
+        self.poll_sample(backend, sample)
+    }
+
+    fn poll_sample(&mut self, backend: &mut Backend, sample: PickerSample) -> Option<PickerEvent> {
         let now = Instant::now();
         if self.generation != sample.generation {
             self.generation = sample.generation;
@@ -149,6 +157,9 @@ impl Picker {
         Some(PickerEvent::Element { session, result })
     }
 }
+
+#[cfg(test)]
+mod smoke;
 
 fn attach_window(backend: &mut Backend, point: PickerPoint) -> Result<Session, String> {
     let target = point.target()?;
