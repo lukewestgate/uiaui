@@ -12,7 +12,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Browse the tree | Both | Expand or collapse branches in the tree pane | `children [selector]` | Browse indexed parent and child relationships in the attached scope. |
 | Select a tree view | Both | Settings → Discovery and freshness → **UI Automation tree** | Start with `--tree-view raw\|control`. Check `status` for the active view | Raw is the default. Changing views in an attached desktop session rebuilds the index and invalidates element IDs. |
 | Refresh and reconcile | Both | Target menu → **Refresh Current Scope** or **Refresh Selected Branch**. Reconciliation intervals in Settings | `refresh [selector]`, `--reconcile-min`, `--reconcile-max` | Refresh the scope or one branch. Periodic reconciliation covers changes without usable UIA events. |
-| Control background discovery | Planned gap | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | Background discovery and events enabled by default. Prompt controls and `status` reporting planned | Explicit refresh remains available while background discovery is paused. |
+| Control background discovery | Both | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | `pause`, `resume`, `events on\|off`, `status` | Pause automatic scans independently of event subscriptions. Explicit refresh remains available while background discovery is paused. |
 | Search text and control type | Both | Search bar and **Filters** | `search`, `--name`, `--aid`, `--exact`, `--type` | Search indexed names and AutomationIds with fuzzy or exact matching. |
 | Filter by window, freshness, and multiple types | Planned gap | **Filters** | Planned window and freshness filters and repeatable `--type` | Move matching into the core. Types combine with OR and filter categories combine with AND. Window filtering stays within the current session. |
 | Filter visibility and sort search results | Planned gap (later) | **Visibility** filter and result sort menu | Core relevance order today | Preserve distinct on-screen, off-screen, and unknown visibility states when adding CLI controls. |
@@ -143,6 +143,8 @@ cargo run --locked -- --reconcile-min 2 --reconcile-max 10
 ```
 
 Use `refresh` for the whole scope or `refresh <id>` for a branch. Use `diagnostics` to see first-result latency, initial coverage, local search and live request timings, event counts, and recent errors.
+
+At the CLI prompt, use `pause` to suspend automatic scans and `resume` to let queued background work continue. Use `events off` to disable event-driven refresh or `events on` to re-enable it. Periodic reconciliation continues when discovery is running. `refresh` still queues an explicit scan while paused. These settings apply to new attachments in the same CLI run. Use `status` to check the current settings.
 
 ## Verify
 

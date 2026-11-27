@@ -267,6 +267,10 @@ impl Backend {
             .map_or(self.config.tree_view, |session| session.0.config.tree_view)
     }
 
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
     pub fn configure(&mut self, config: Config) -> Res<()> {
         validate_config(config)?;
         if let Some(session) = self.session()
@@ -1300,6 +1304,13 @@ impl Attached {
                 Ok(LiveReply::Unwatched(count))
             }
             Operation::Refresh(branch) => {
+                let now = Instant::now();
+                if branch.is_none() && self.windows.is_empty() {
+                    self.topology(now)?;
+                    if self.session.status().connection == Connection::Unavailable {
+                        return Err("The target session is unavailable.".into());
+                    }
+                }
                 let branches = match branch {
                     Some(id) if self.nodes.contains_key(&id) => vec![id],
                     Some(_) => return Err("Unknown element ID.".into()),
@@ -1307,7 +1318,7 @@ impl Attached {
                 };
                 for id in branches {
                     self.invalidate(id);
-                    self.jobs.schedule(id, Priority::Explicit, Instant::now());
+                    self.jobs.schedule(id, Priority::Explicit, now);
                 }
                 self.update_status();
                 Ok(LiveReply::RefreshQueued)

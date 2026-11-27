@@ -82,6 +82,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paused_scheduler_runs_explicit_refresh_and_keeps_background_work() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        scheduler.schedule(1, Priority::Dirty, now);
+        scheduler.schedule(2, Priority::Discovery, now);
+        scheduler.schedule(3, Priority::Reconcile, now);
+        assert_eq!(scheduler.pop_allowed(now, false, true), None);
+
+        scheduler.schedule(2, Priority::Explicit, now);
+        assert_eq!(
+            scheduler.pop_allowed(now, false, true),
+            Some((2, Priority::Explicit))
+        );
+        assert_eq!(scheduler.pop_allowed(now, false, true), None);
+        assert_eq!(scheduler.pop(now, false), Some((1, Priority::Dirty)));
+        assert_eq!(scheduler.pop(now, false), Some((3, Priority::Reconcile)));
+    }
+
+    #[test]
     fn coalesces_hints_and_can_pick_an_older_background_job() {
         let now = Instant::now();
         let mut scheduler = Scheduler::default();

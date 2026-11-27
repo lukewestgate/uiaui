@@ -35,7 +35,10 @@ unhighlight                      Clear the highlight
 watch [selector] [--fields names] [--interval ms]  Pin an element or list watches
 unwatch <id|all>                  Stop one or all watches
 refresh, r [selector]             Queue a refresh of the scope or a branch
-status, st                        Show tree view, coverage, and freshness
+pause                            Pause background discovery
+resume                           Resume background discovery
+events on|off                    Turn event-driven refresh on or off
+status, st                        Show tree view, discovery settings, and coverage
 diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
@@ -61,6 +64,8 @@ enum Command<'a> {
     Watch(Option<(Selector<'a>, WatchOptions)>),
     Unwatch(Option<ElementId>),
     Refresh(Option<Selector<'a>>),
+    Discovery(bool),
+    Events(bool),
     Status,
     Diagnostics,
     Help,
@@ -284,6 +289,11 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         "unwatch" if rest.eq_ignore_ascii_case("all") => Command::Unwatch(None),
         "unwatch" => Command::Unwatch(Some(element_id(rest)?)),
         "refresh" => Command::Refresh(selector(&arguments(rest, ArgumentMode::Default)?)?),
+        "pause" if rest.is_empty() => Command::Discovery(false),
+        "resume" if rest.is_empty() => Command::Discovery(true),
+        "events" if rest.eq_ignore_ascii_case("on") => Command::Events(true),
+        "events" if rest.eq_ignore_ascii_case("off") => Command::Events(false),
+        "events" => return Err("Use events on or events off.".into()),
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
@@ -409,8 +419,13 @@ impl Shell {
     fn finish_attach(&mut self, session: &Session) -> String {
         self.current.store(session.id(), Ordering::Release);
         self.page = None;
+        let discovery = if self.backend.config().background {
+            "Indexing runs in the background."
+        } else {
+            "Background discovery is paused. Use refresh or resume to start indexing."
+        };
         format!(
-            "Attaching to {} (PID {}). Indexing runs in the background.",
+            "Attaching to {} (PID {}). {discovery}",
             safe(&session.target().label),
             session.target().pid
         )
@@ -570,8 +585,8 @@ impl Shell {
                 }
                 self.page_text()
             }
-            Command::Status => status_text(self.backend.session(), self.backend.tree_view()),
-            Command::Diagnostics => diagnostics_text(self.session()?, self.backend.tree_view()),
+            Command::Status => status_text(&self.backend),
+            Command::Diagnostics => diagnostics_text(&self.backend, self.session()?),
             Command::Inspect(selector, details) => {
                 let Some(ids) = self.select(Some(selector), false)? else {
                     return Ok(self.selection_text());
@@ -612,6 +627,28 @@ impl Shell {
                     .backend
                     .refresh(ids.first().copied())
                     .map(Outcome::Live);
+            }
+            Command::Discovery(background) => {
+                self.backend.configure(Config {
+                    background,
+                    ..self.backend.config()
+                })?;
+                if background {
+                    "Background discovery resumed.".into()
+                } else {
+                    "Background discovery paused.".into()
+                }
+            }
+            Command::Events(events) => {
+                self.backend.configure(Config {
+                    events,
+                    ..self.backend.config()
+                })?;
+                if events {
+                    "Event-driven refresh enabled.".into()
+                } else {
+                    "Event-driven refresh disabled.".into()
+                }
             }
             Command::Help => HELP.into(),
             Command::Quit => return Ok(Outcome::Quit),
@@ -801,13 +838,23 @@ fn property(value: Option<&str>) -> String {
     }
 }
 
-fn status_text(session: Option<&Session>, view: TreeView) -> String {
-    let view = match view {
+fn status_text(backend: &Backend) -> String {
+    let view = match backend.tree_view() {
         TreeView::Raw => "Raw",
         TreeView::Control => "Control",
     };
-    let Some(session) = session else {
-        return format!("No target attached.\nTree view · {view}");
+    let config = backend.config();
+    let background = if config.background {
+        "Running"
+    } else {
+        "Paused"
+    };
+    let events = if config.events { "On" } else { "Off" };
+    let settings = format!(
+        "Tree view · {view}\nBackground discovery · {background}\nEvent-driven refresh · {events}"
+    );
+    let Some(session) = backend.session() else {
+        return format!("No target attached.\n{settings}");
     };
     let status = session.status();
     let state = match status.connection {
@@ -818,14 +865,17 @@ fn status_text(session: Option<&Session>, view: TreeView) -> String {
         Connection::Detached => "Detached",
     };
     let mut output = format!(
-        "{} (PID {}) · {state} · {} indexed · {} pending\nTree view · {view}",
+        "{} (PID {}) · {state} · {} indexed · {} pending\n{settings}",
         safe(&session.target().label),
         session.target().pid,
         status.indexed,
         status.pending
     );
-    if status.event_warning {
-        output.push_str("\nSome UIA event subscriptions failed. Reconciliation is active.");
+    if status.event_warning && config.events {
+        output.push_str("\nSome UIA event subscriptions failed.");
+        if config.background {
+            output.push_str(" Reconciliation is active.");
+        }
     }
     if let Some(error) = status.error {
         let _ = write!(output, "\n{}", safe(&error));
@@ -833,9 +883,9 @@ fn status_text(session: Option<&Session>, view: TreeView) -> String {
     output
 }
 
-fn diagnostics_text(session: &Session, view: TreeView) -> String {
+fn diagnostics_text(backend: &Backend, session: &Session) -> String {
     let data = session.diagnostics();
-    let mut output = status_text(Some(session), view);
+    let mut output = status_text(backend);
     for (label, time) in [
         ("First indexed result", data.first_result),
         ("Initial coverage", data.initial_coverage),
@@ -1308,6 +1358,23 @@ pub fn run() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_discovery_and_event_controls() {
+        assert_eq!(parse("pause"), Ok(Some(Command::Discovery(false))));
+        assert_eq!(parse("RESUME"), Ok(Some(Command::Discovery(true))));
+        assert_eq!(parse("events OFF"), Ok(Some(Command::Events(false))));
+        assert_eq!(parse("events on"), Ok(Some(Command::Events(true))));
+        for command in [
+            "pause now",
+            "resume now",
+            "events",
+            "events off now",
+            "events maybe",
+        ] {
+            assert!(parse(command).is_err(), "{command}");
+        }
+    }
 
     #[test]
     fn startup_tree_view_defaults_to_raw_and_accepts_control() {
