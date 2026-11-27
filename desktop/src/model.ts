@@ -21,9 +21,10 @@ export type Status = {
 export type Pulse = { session: number; revision: number; status: Status; last_update: Timestamp | null };
 export type Snapshot = Pulse & { rows: Entry[] };
 export type Inspection = { element: ElementRow; properties: [string, string][]; patterns: string[] };
-export type WatchInfo = { element: number; available: boolean; options: { fields: string[]; interval: Duration } };
+export type WatchInfo = { element: number; available: boolean; options: { fields: string[]; interval: Duration }; values: Record<string, string> };
 export type WatchUpdate = { element: number; changes: { field: string; previous: string | null; current: string | null }[] };
-export type WatchEvent = { session: number; update: WatchUpdate };
+export type WatchEvent = { session: number; watcher: number; update: WatchUpdate };
+export type WatchValues = Map<string, { name: string; value: string | null; previous?: string | null; change?: number; at?: number }>;
 export type DiagnosticEvent = { id: number; at: Timestamp; severity: string; area: string; message: string };
 export type Diagnostic = {
   events: number; elements_processed: number; log: DiagnosticEvent[];
@@ -50,14 +51,11 @@ export const defaults: Preferences = {
 };
 export type LiveAction =
   | { kind: "inspect"; id: number; details: boolean }
-  | { kind: "highlight"; id: number; hold: boolean }
-  | { kind: "clearHighlight" }
   | { kind: "refresh" | "unwatch"; id?: number }
   | { kind: "watch"; id: number; fields: string[]; interval?: number }
   | { kind: "watches" };
 export type LiveReply =
   | { kind: "inspection"; data: Inspection }
-  | { kind: "highlighted"; data: { visible_for: Duration; held: boolean; shown: number[]; skipped: [number, string][] } }
   | { kind: "watching"; data: WatchInfo }
   | { kind: "watches"; data: WatchInfo[] }
   | { kind: "unwatched"; data: number }
@@ -72,6 +70,8 @@ export const api = {
     invoke<{ session: number; ids: number[] }>("search", { session, text, field, exact }),
   act: (session: number, action: LiveAction) =>
     invoke<{ session: number; request: number; result: LiveReply | null }>("act", { session, action }),
+  highlights: (session: number, revision: number, selected: number[], hover: number | null) =>
+    invoke<void>("set_highlights", { session, revision, selected, hover }),
   diagnostics: (session: number) => invoke<Diagnostic>("diagnostics", { session }),
   preferences: () => invoke<Preferences>("preferences"),
   save: (value: Preferences) => invoke<Pulse | null>("save_preferences", { value }),

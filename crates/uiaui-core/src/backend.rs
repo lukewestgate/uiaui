@@ -1,4 +1,4 @@
-use crate::platform::overlay::{self, Overlay, OverlayStyle};
+use crate::platform::overlay::{self, Mark, Overlay, OverlayStyle, Selection};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
 use crate::tracking::{Properties, WatchPin};
@@ -6,7 +6,7 @@ use crate::{
     Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter, WatchInfo,
     WatchOptions, WatchStream,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -116,6 +116,7 @@ struct SessionData {
     index: Index,
     status: Mutex<Status>,
     diagnostics: Mutex<Diagnostics>,
+    highlight_status: Mutex<BTreeMap<ElementId, String>>,
     attached_at: Instant,
     config: Config,
 }
@@ -170,6 +171,10 @@ impl Session {
         self.0.diagnostics.lock().unwrap().clone()
     }
 
+    pub fn highlight_status(&self) -> BTreeMap<ElementId, String> {
+        self.0.highlight_status.lock().unwrap().clone()
+    }
+
     pub fn last_update(&self) -> Option<SystemTime> {
         self.0.diagnostics.lock().unwrap().last_update
     }
@@ -207,6 +212,7 @@ enum Command {
     Attach(Session),
     Detach,
     Configure(Config),
+    Selection(u64),
     Live(u64, Operation, mpsc::Sender<Res<LiveReply>>),
     Shutdown,
 }
@@ -265,10 +271,6 @@ impl Backend {
     }
 
     pub fn attach(&mut self, target: Target) -> Res<Session> {
-        self.overlay.clear();
-        if let Some(old) = self.session.take() {
-            old.close(Connection::Detached, None);
-        }
         let session = Session(Arc::new(SessionData {
             id: self.next_request.fetch_add(1, Ordering::Relaxed),
             target,
@@ -283,10 +285,15 @@ impl Backend {
                 paused: !self.config.background,
             }),
             diagnostics: Mutex::new(Diagnostics::default()),
+            highlight_status: Mutex::new(BTreeMap::new()),
             attached_at: Instant::now(),
             config: self.config,
         }));
         self.send(Command::Attach(session.clone()))?;
+        if let Some(old) = &self.session {
+            old.close(Connection::Detached, None);
+        }
+        self.overlay.clear();
         self.session = Some(session.clone());
         Ok(session)
     }
@@ -329,6 +336,37 @@ impl Backend {
 
     pub fn clear_highlight(&self) {
         self.overlay.clear();
+    }
+
+    pub fn set_highlights(
+        &self,
+        revision: u64,
+        selected: BTreeSet<ElementId>,
+        hover: Option<ElementId>,
+    ) -> Res<()> {
+        let session = self.session().ok_or("Choose a target first.")?.id();
+        if self.overlay.select(revision, selected, hover) {
+            self.send(Command::Selection(session))?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_target(&self, target: &Target) -> Res<()> {
+        if let Some(window) = target.window {
+            platform::check_window(target, window)?;
+        }
+        if platform::process_info(target.pid, false).map(|(born, _)| born) != Some(target.born) {
+            return Err("The target process exited or restarted.".into());
+        }
+        if !platform::enumerate()?.iter().any(|window| {
+            window.pid == target.pid
+                && window.visible
+                && !window.title.is_empty()
+                && target.window.is_none_or(|handle| handle == window.handle)
+        }) {
+            return Err("The target no longer has an inspectable window.".into());
+        }
+        Ok(())
     }
 
     pub fn watch(&self, id: ElementId, options: WatchOptions) -> Res<(Request, WatchStream)> {
@@ -435,6 +473,7 @@ struct Attached {
     overlay: Overlay,
     highlighted: Option<(HashSet<ElementId>, u64)>,
     held: Option<HeldHighlight>,
+    interactive: Option<InteractiveHighlights>,
     watches: BTreeMap<ElementId, WatchPin>,
     samples: HashMap<ElementId, (Instant, Res<TrackedSample>)>,
 }
@@ -456,6 +495,17 @@ struct HeldHighlight {
     cursor: usize,
     bounds: BTreeMap<ElementId, Bounds>,
     submitted: Vec<(ElementId, Bounds)>,
+}
+
+struct InteractiveHighlights {
+    selection: Selection,
+    bounds: BTreeMap<ElementId, Bounds>,
+    changes: BTreeMap<ElementId, (Bounds, Instant)>,
+    selected: Vec<ElementId>,
+    hover_next: Instant,
+    selected_next: Instant,
+    cursor: usize,
+    submitted: Vec<Mark>,
 }
 
 fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
@@ -532,6 +582,18 @@ fn handle(
                 attached.configure(config);
             }
         }
+        Command::Selection(session) => {
+            if let (Ok(automation), Some(attached)) = (automation, active.as_mut())
+                && attached.session.id() == session
+                && !matches!(
+                    attached.session.status().connection,
+                    Connection::Unavailable | Connection::Detached
+                )
+                && let Some(selection) = overlay.take_selection()
+            {
+                attached.update_selection(automation, selection);
+            }
+        }
         Command::Live(id, operation, sender) => {
             let result = match (automation, active.as_mut().filter(|a| a.session.id() == id)) {
                 (Ok(automation), Some(attached))
@@ -587,6 +649,7 @@ impl Attached {
             overlay,
             highlighted: None,
             held: None,
+            interactive: None,
             watches: BTreeMap::new(),
             samples: HashMap::new(),
         }
@@ -803,12 +866,13 @@ impl Attached {
             now.saturating_duration_since(*sampled) < Duration::from_millis(35)
         });
         let picked_tracking = self.track_highlight(automation, now);
+        let picked_interactive = self.track_interactive(automation, now);
         let picked_watch = self.track_watch(automation, now);
         self.events(automation, now);
         let Some((branch, priority)) = self.jobs.pop_allowed(now, oldest, !self.config.background)
         else {
             self.update_status();
-            return picked_tracking || picked_watch;
+            return picked_tracking || picked_interactive || picked_watch;
         };
         let overlapping: Vec<_> = self
             .scans
@@ -1282,18 +1346,42 @@ impl Attached {
             platform::live_bounds(&ui, self.windows[&row.window].handle)?
         } else {
             let sample = self.tracked_sample(automation, id)?;
-            if sample.geometry.visible == Some(false) {
-                return Err("The element is off-screen.".into());
-            }
-            sample
-                .geometry
-                .bounds
-                .ok_or("The element has no readable bounds.")?
+            return outline_bounds(&sample.geometry);
         };
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return Err("The element has unusable bounds.".into());
         }
         Ok(rect)
+    }
+
+    fn desktop_outline(&self, automation: &Automation, id: ElementId) -> Res<Bounds> {
+        if let Some((time, Ok(sample))) = self.samples.get(&id)
+            && time.elapsed() < Duration::from_millis(35)
+        {
+            return outline_bounds(&sample.geometry);
+        }
+        let node = self.nodes.get(&id).ok_or("The element is unavailable.")?;
+        let root = self
+            .windows
+            .get(&node.row.window)
+            .ok_or("The window closed.")?;
+        platform::check_window(self.session.target(), root.handle)?;
+        let element = node
+            .ui
+            .build_updated_cache(&automation.tracking_cache)
+            .map_err(platform::ui_error)?;
+        if !node.runtime.is_empty() {
+            let cached = platform::cached_runtime(&element);
+            let runtime = if cached.is_empty() {
+                element.get_runtime_id().map_err(platform::ui_error)?
+            } else {
+                cached
+            };
+            if runtime != node.runtime {
+                return Err("The element identity changed.".into());
+            }
+        }
+        outline_bounds(&platform::cached_geometry(&element, root.handle))
     }
 
     fn tracked_sample(&mut self, automation: &Automation, id: ElementId) -> Res<TrackedSample> {
@@ -1402,10 +1490,181 @@ impl Attached {
         };
         let mut pin = self.watches.remove(&id).unwrap();
         let sample = self.watch_sample(automation, id, &pin.options).ok();
-        if pin.observe(id, sample) {
+        let (active, changed) = pin.observe(id, sample);
+        if active {
             self.watches.insert(id, pin);
         }
+        if changed
+            && self.interactive.is_some()
+            && let Ok(bounds) = self.highlight_bounds(automation, id, false)
+            && let Some(mut tracking) = self.interactive.take()
+        {
+            if tracking.selection.selected.contains(&id) || tracking.selection.hover == Some(id) {
+                tracking.bounds.insert(id, bounds);
+            }
+            tracking.changes.insert(id, (bounds, Instant::now()));
+            self.submit_selection(&mut tracking);
+            self.interactive = Some(tracking);
+        }
         true
+    }
+
+    fn update_selection(&mut self, automation: &Automation, selection: Selection) {
+        let now = Instant::now();
+        let mut tracking = self
+            .interactive
+            .take()
+            .filter(|old| old.selection.generation == selection.generation)
+            .unwrap_or_else(|| InteractiveHighlights {
+                selection: Selection::default(),
+                bounds: BTreeMap::new(),
+                changes: BTreeMap::new(),
+                selected: Vec::new(),
+                hover_next: now,
+                selected_next: now,
+                cursor: 0,
+                submitted: Vec::new(),
+            });
+        let previous = tracking.selection.clone();
+        tracking.selection = selection;
+        if previous.selected != tracking.selection.selected {
+            let added = tracking
+                .selection
+                .selected
+                .difference(&previous.selected)
+                .next()
+                .copied();
+            tracking.selected = tracking.selection.selected.iter().copied().collect();
+            tracking.cursor = 0;
+            tracking.selected_next = now;
+            self.session
+                .0
+                .highlight_status
+                .lock()
+                .unwrap()
+                .retain(|id, _| tracking.selection.selected.contains(id));
+            if let Some(id) = added {
+                self.sample_outline(automation, &mut tracking, id);
+            }
+        }
+        tracking.bounds.retain(|id, _| {
+            tracking.selection.selected.contains(id) || tracking.selection.hover == Some(*id)
+        });
+        if previous.hover != tracking.selection.hover
+            && let Some(id) = tracking.selection.hover
+        {
+            // Resolve only the most recent hover before discovery resumes.
+            self.sample_outline(automation, &mut tracking, id);
+            tracking.hover_next = Instant::now() + HOLD_INTERVAL;
+        }
+        self.submit_selection(&mut tracking);
+        self.interactive = Some(tracking);
+    }
+
+    fn sample_outline(
+        &mut self,
+        automation: &Automation,
+        tracking: &mut InteractiveHighlights,
+        id: ElementId,
+    ) {
+        let result = self.desktop_outline(automation, id);
+        match &result {
+            Ok(bounds) => {
+                tracking.bounds.insert(id, *bounds);
+            }
+            Err(_) => {
+                tracking.bounds.remove(&id);
+                tracking.changes.remove(&id);
+            }
+        }
+        if tracking.selection.selected.contains(&id) {
+            let mut status = self.session.0.highlight_status.lock().unwrap();
+            if let Err(error) = result {
+                status.insert(id, error);
+            } else {
+                status.remove(&id);
+            }
+        }
+    }
+
+    fn submit_selection(&self, tracking: &mut InteractiveHighlights) {
+        tracking
+            .changes
+            .retain(|_, (_, started)| started.elapsed() < overlay::CHANGE_DURATION);
+        let mut marks: BTreeMap<_, _> = tracking
+            .bounds
+            .iter()
+            .map(|(&id, &bounds)| {
+                (
+                    id,
+                    Mark {
+                        id,
+                        bounds,
+                        change: None,
+                    },
+                )
+            })
+            .collect();
+        for (&id, &(bounds, started)) in &tracking.changes {
+            marks
+                .entry(id)
+                .or_insert(Mark {
+                    id,
+                    bounds,
+                    change: None,
+                })
+                .change = Some(started);
+        }
+        let marks: Vec<_> = marks.into_values().collect();
+        if marks != tracking.submitted {
+            if let Err(error) = self
+                .overlay
+                .show_selection(marks.clone(), tracking.selection.generation)
+            {
+                self.session.error(error);
+            } else {
+                tracking.submitted = marks;
+            }
+        }
+    }
+
+    fn track_interactive(&mut self, automation: &Automation, now: Instant) -> bool {
+        let Some(mut tracking) = self.interactive.take() else {
+            return false;
+        };
+        if !self.overlay.is_current(tracking.selection.generation) {
+            return false;
+        }
+        let mut worked = false;
+        if now >= tracking.hover_next
+            && let Some(id) = tracking.selection.hover
+        {
+            self.sample_outline(automation, &mut tracking, id);
+            tracking.hover_next = now + HOLD_INTERVAL;
+            worked = true;
+        }
+        if now >= tracking.selected_next && !tracking.selected.is_empty() {
+            let budget = Instant::now() + Duration::from_millis(8);
+            for _ in 0..8 {
+                let id = tracking.selected[tracking.cursor];
+                self.sample_outline(automation, &mut tracking, id);
+                tracking.cursor += 1;
+                if tracking.cursor == tracking.selected.len() {
+                    tracking.cursor = 0;
+                    tracking.selected_next = Instant::now() + HOLD_INTERVAL;
+                    break;
+                }
+                if Instant::now() >= budget {
+                    break;
+                }
+            }
+            worked = true;
+        }
+        if worked || !tracking.changes.is_empty() {
+            self.submit_selection(&mut tracking);
+        }
+        self.interactive = Some(tracking);
+        worked
     }
 
     fn track_highlight(&mut self, automation: &Automation, now: Instant) -> bool {
@@ -1592,11 +1851,27 @@ impl Attached {
     }
 }
 
+fn outline_bounds(geometry: &platform::Geometry) -> Res<Bounds> {
+    if geometry.visible == Some(false) {
+        return Err("The element is off-screen.".into());
+    }
+    let bounds = geometry
+        .bounds
+        .ok_or("The element has no readable bounds.")?;
+    if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+        return Err("The element has unusable bounds.".into());
+    }
+    Ok(bounds)
+}
+
 impl Drop for Attached {
     fn drop(&mut self) {
         self.clear_highlight();
         if let Some(held) = &self.held {
             self.overlay.clear_if_current(held.generation);
+        }
+        if let Some(tracking) = &self.interactive {
+            self.overlay.clear_if_current(tracking.selection.generation);
         }
     }
 }

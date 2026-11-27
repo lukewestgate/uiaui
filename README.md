@@ -19,7 +19,9 @@ The script uses the Windows Rust toolchain, Microsoft C++ Build Tools, and Node.
 
 The desktop installer provisions WebView2 when needed. The local builds are unsigned. Run the desktop app in development with `npm ci` followed by `npm run tauri dev` from `desktop/`.
 
-Desktop preferences are stored per user. The target picker starts without an attached target. Choose a process or a window, then use the Inspector’s shared selection to navigate between search results, the tree, live details, highlights, and watches. Settings and Diagnostics are available from the application menu.
+Desktop preferences are stored per user. Choose a process or window to open its collapsed UIA tree. Double-click a branch to expand or collapse it. Use the top-left switcher to change applications. Search shows matches in the tree pane, and **Reveal in tree** opens the hierarchy around a match.
+
+Hover an element to preview its outline on the target. Check any number of tree rows to keep their outlines visible. Selecting an element opens Details and automatically watches its readable properties, including values inside supported patterns. Changes update the displayed values and pulse the target outline twice. Settings and Diagnostics are available from the application menu.
 
 ## Run the CLI on Windows
 

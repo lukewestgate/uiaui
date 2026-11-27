@@ -18,6 +18,7 @@ fn main() {
             bridge::snapshot,
             bridge::search,
             bridge::act,
+            bridge::set_highlights,
             bridge::diagnostics,
             bridge::preferences,
             bridge::save_preferences

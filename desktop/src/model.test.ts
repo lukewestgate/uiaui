@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { arrangeRows, filtersFor, flattenTree, type ElementRow, type Entry } from "./model";
+import { treeGuides, treeIndent, treeMinWidth } from "./tree-layout";
 
 function row(id: number, parent: number | null, name: string, control_type = "Button"): ElementRow {
   return { id, parent, window: 1, name, control_type, automation_id: null,
@@ -29,5 +30,15 @@ describe("indexed inspector views", () => {
     const branches = new Map<number | null, Entry[]>([[null, [root]], [1, [first]], [2, [second]]]);
     expect(flattenTree(branches, new Set([1])).map(item => [item.entry[0].id, item.depth])).toEqual([[1, 0], [2, 1]]);
     expect(flattenTree(branches, new Set([1, 2])).map(item => [item.entry[0].id, item.depth])).toEqual([[1, 0], [2, 1], [3, 2]]);
+  });
+
+  it("keeps indenting deep rows and reserves horizontal space for their labels", () => {
+    const deep = { entry: [row(2, 1, "Save"), "Indexed"] as Entry, depth: 120, expanded: false, hasChildren: false };
+    expect(treeIndent(13) - treeIndent(12)).toBe(7);
+    expect(treeIndent(120) - treeIndent(119)).toBe(7);
+    const guides = treeGuides(deep.depth);
+    expect(guides.offset + guides.full + guides.compact).toBe(treeIndent(deep.depth));
+    expect(guides.compact).toBe(7 * guides.step);
+    expect(treeMinWidth([deep]) - treeMinWidth([{ ...deep, depth: 0 }])).toBe(treeIndent(deep.depth));
   });
 });

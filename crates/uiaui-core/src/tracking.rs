@@ -53,6 +53,7 @@ pub struct WatchInfo {
     pub element: ElementId,
     pub options: WatchOptions,
     pub available: bool,
+    pub values: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,10 +115,13 @@ impl WatchPin {
         )
     }
 
-    pub fn observe(&mut self, element: ElementId, sample: Option<Properties>) -> bool {
+    pub fn observe(&mut self, element: ElementId, sample: Option<Properties>) -> (bool, bool) {
         self.next = Instant::now() + self.options.interval;
         let changes = self.baseline.observe(sample);
-        changes.is_empty() || self.updates.send(WatchUpdate { element, changes }).is_ok()
+        let changed = changes.iter().any(|change| change.field != "Availability");
+        let active =
+            changes.is_empty() || self.updates.send(WatchUpdate { element, changes }).is_ok();
+        (active, active && changed)
     }
 
     pub fn is_active(&self) -> bool {
@@ -129,6 +133,7 @@ impl WatchPin {
             element,
             options: self.options.clone(),
             available: self.baseline.available.unwrap_or(false),
+            values: self.baseline.last_properties.clone().unwrap_or_default(),
         }
     }
 }
@@ -149,7 +154,8 @@ impl Baseline {
     fn observe(&mut self, sample: Option<Properties>) -> Vec<PropertyChange> {
         let mut changes = Vec::new();
         let available = sample.is_some();
-        if let Some(previous) = self.available.replace(available)
+        let previous_availability = self.available.replace(available);
+        if let Some(previous) = previous_availability
             && previous != available
         {
             let label = |value| Some(if value { "available" } else { "unavailable" }.into());
@@ -160,7 +166,10 @@ impl Baseline {
             });
         }
         if let Some(current) = sample
-            && let Some(previous) = self.last_properties.replace(current)
+            && let Some(previous) = self
+                .last_properties
+                .replace(current)
+                .or_else(|| (previous_availability == Some(false)).then(Properties::new))
         {
             let current = self.last_properties.as_ref().unwrap();
             for (field, old) in &previous {
@@ -231,6 +240,20 @@ mod tests {
         );
         assert!(baseline.observe(None).is_empty());
         assert_eq!(baseline.observe(b)[0].current.as_deref(), Some("available"));
+    }
+
+    #[test]
+    fn first_available_sample_after_an_error_supplies_all_values() {
+        let mut baseline = Baseline::default();
+        assert!(baseline.observe(None).is_empty());
+        let changes = baseline.observe(sample(&[
+            ("Name", "Editor"),
+            ("ValuePattern.Value", "Draft"),
+        ]));
+        assert_eq!(changes[0].field, "Availability");
+        assert_eq!(changes[0].current.as_deref(), Some("available"));
+        assert_eq!(changes[1].current.as_deref(), Some("Editor"));
+        assert_eq!(changes[2].current.as_deref(), Some("Draft"));
     }
 
     #[test]

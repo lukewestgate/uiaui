@@ -1,7 +1,9 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type Inspection, type Preferences, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchInfo, type WatchUpdate } from "./model";
+import { label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type Preferences, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchUpdate, type WatchValues } from "./model";
+import { Icon, TypeIcon } from "./icons";
+import { treeGuides, treeIndent } from "./tree-layout";
 
 export type Action = { label: string; run: () => void; disabled?: boolean; key?: string; checked?: boolean };
 export type Actions = Record<string, Action>;
@@ -9,9 +11,9 @@ export type Actions = Record<string, Action>;
 const menus: [string, string[]][] = [
   ["File", ["choose", "disconnect", "settings", "exit"]],
   ["Edit", ["copy", "copyName", "copyAid", "copyProperty", "selectAll"]],
-  ["View", ["focus", "tree", "details", "resetLayout", "diagnostics"]],
+  ["View", ["focus", "details", "resetLayout", "diagnostics"]],
   ["Target", ["reloadTargets", "refresh", "branch", "pause"]],
-  ["Inspect", ["highlight", "hold", "clearHighlight", "inspect", "reveal", "watch", "unwatch"]],
+  ["Inspect", ["highlight", "clearHighlight", "inspect", "reveal"]],
   ["Help", ["shortcuts", "about"]],
 ];
 
@@ -19,7 +21,7 @@ function MenuItems({ names, actions }: { names: string[]; actions: Actions }) {
   return <>{names.map(name => {
     const action = actions[name];
     return <Menu.Item key={name} disabled={action.disabled} className="menu-item" onSelect={action.run}>
-      <span>{action.checked === undefined ? "" : action.checked ? "✓ " : ""}{action.label}</span>
+      <span className="menu-label">{action.checked && <Icon name="check"/>}{action.label}</span>
       {action.key && <kbd>{action.key}</kbd>}
     </Menu.Item>;
   })}</>;
@@ -40,9 +42,50 @@ export function ActionButton({ action, children, className = "" }: {
   action: Action; children?: ReactNode; className?: string;
 }) {
   return <button type="button" className={className} disabled={action.disabled} onClick={action.run}
-    title={action.key ? `${action.label} (${action.key})` : action.label} aria-pressed={action.checked}>
+    title={action.key ? `${action.label} (${action.key})` : action.label} aria-label={action.label} aria-pressed={action.checked}>
     {children ?? action.label}
   </button>;
+}
+
+export function TargetSwitcher({ targets, target, loading, error, refresh, attach, chooseWindow }: {
+  targets: Target[]; target: Target | null; loading: boolean; error: string; refresh: () => void;
+  attach: (key: string) => Promise<boolean>; chooseWindow: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const apps = useMemo(() => targets.filter(item => item.scope === "process").sort((a, b) => a.name.localeCompare(b.name)), [targets]);
+  const application = apps.find(item => item.pid === target?.pid)?.name ?? target?.name ?? "Choose target";
+  const scope = target?.scope === "window" ? target.name : "All windows";
+  return <Menu.Root open={open} onOpenChange={next => { setOpen(next); if (next) refresh(); }}>
+    <Menu.Trigger className="target-switch" aria-label={`Switch target application, ${application}, ${scope}`}>
+      <Icon name="app"/><strong className="truncate">{application}</strong><span className="target-scope truncate" title={scope}>{scope}</span><Icon name="down"/>
+    </Menu.Trigger>
+    <Menu.Portal><Menu.Content className="menu-content switch-menu" align="start" sideOffset={5}>
+      <Menu.Label className="menu-note">Available applications</Menu.Label>
+      {loading && <p className="menu-note" role="status">{apps.length ? "Refreshing targets…" : "Finding targets…"}</p>}
+      {error && <p className="menu-note error" role="alert">{error}</p>}
+      {!loading && !error && !apps.length && <p className="menu-note">No inspectable applications found.</p>}
+      <div className="menu-list">{apps.map(item => <Menu.Item key={item.pid} className="menu-item" disabled={loading} onSelect={event => {
+        event.preventDefault(); void attach(item.key).then(success => { if (success) setOpen(false); });
+      }}><Icon name="app"/><span className="menu-identity"><strong className="truncate">{item.name}</strong><span className="quiet">PID {item.pid}</span></span>{item.pid === target?.pid && <span aria-label="Current application"><Icon name="check"/></span>}</Menu.Item>)}</div>
+      <Menu.Separator className="menu-rule"/>
+      <Menu.Item className="menu-item" onSelect={chooseWindow}><span className="menu-label"><Icon name="app"/>Choose a window…</span></Menu.Item>
+    </Menu.Content></Menu.Portal>
+  </Menu.Root>;
+}
+
+export function HighlightsMenu({ items, onRemove, clear }: {
+  items: { key: string; name: string; description?: string }[];
+  onRemove: (key: string) => void; clear: Action;
+}) {
+  return <Menu.Root><Menu.Trigger className="tracked-trigger" aria-label={`Highlights, ${items.length} checked`}>
+    <Icon name="target"/><span>Highlights</span><span className="tracking-count">{items.length}</span>
+  </Menu.Trigger><Menu.Portal><Menu.Content className="menu-content" align="end" sideOffset={5}>
+    {items.length ? <><div className="menu-list">{items.map(item => <Menu.Item key={item.key} className="menu-item" aria-label={`Remove ${item.name}`} onSelect={event => {
+      event.preventDefault(); onRemove(item.key);
+    }}><span className="menu-identity"><strong className="truncate" title={item.name}>{item.name}</strong>{item.description && <span className="quiet">{item.description}</span>}</span><Icon name="close"/></Menu.Item>)}</div>
+      <Menu.Separator className="menu-rule"/><Menu.Item className="menu-item" onSelect={clear.run}>{clear.label}</Menu.Item></>
+      : <p className="menu-note">No highlights checked.</p>}
+  </Menu.Content></Menu.Portal></Menu.Root>;
 }
 
 export function TargetPicker({ targets, query, onQuery, choice, onChoice, selectedScope, onScope,
@@ -75,11 +118,10 @@ export function TargetPicker({ targets, query, onQuery, choice, onChoice, select
   const chosen = targets.find(target => target.key === choice);
   return <main className="picker-page">
     <section className="picker panel" aria-labelledby="picker-title">
-      <header className="picker-header"><div><h1 id="picker-title">Choose a target</h1>
-        <p>Select a running application to inspect.</p></div>
-        <button onClick={refresh} disabled={loading}>Refresh</button></header>
+      <header className="picker-header"><h1 id="picker-title">Choose a target</h1>
+        <button onClick={refresh} disabled={loading} className="with-icon"><Icon name="refresh"/>Refresh</button></header>
       <div className="picker-search">
-        <label className="search-field"><span aria-hidden>⌕</span><input aria-label="Filter targets" autoFocus
+        <label className="search-field"><Icon name="search"/><input aria-label="Filter targets" autoFocus
           value={query} onChange={event => onQuery(event.target.value)} placeholder="Filter by process, PID, or window title"/></label>
         <div className="segmented" aria-label="Target scope">
           <button aria-pressed={selectedScope === "process"} onClick={() => onScope("process")}>Processes</button>
@@ -97,8 +139,8 @@ export function TargetPicker({ targets, query, onQuery, choice, onChoice, select
             <div className={`target-table target-row ${choice === target.key ? "active" : ""}`}>
               <div className="target-identity">
                 <button className="icon-button disclosure" aria-label={`Windows for ${target.name}`} aria-expanded={open}
-                  disabled={!windows.length || selectedScope === "window"} onClick={() => toggle(target.pid)}>{open ? "⌄" : "›"}</button>
-                <span className="app-glyph" aria-hidden>▣</span>
+                  disabled={!windows.length || selectedScope === "window"} onClick={() => toggle(target.pid)}><Icon name={open ? "down" : "right"}/></button>
+                <span className="app-glyph"><Icon name="app"/></span>
                 <button className="target-name" aria-pressed={choice === target.key} onClick={() => onChoice(target.key)}
                   onDoubleClick={() => connect(target.key)}>{target.name}</button>
               </div>
@@ -121,50 +163,101 @@ export function TargetPicker({ targets, query, onQuery, choice, onChoice, select
   </main>;
 }
 
-export function VirtualRows<T>({ rows, estimate, name, selected, identify, render, choose, activate, onTreeKey, tree, reveal }:
+export function VirtualRows<T>({ rows, estimate, name, selected, identify, render, choose, onTreeKey, tree, reveal, highlight, hover, scroll, scrollKey,
+  header, contentWidth, horizontal, indent }:
   { rows: T[]; estimate: number; name: string; selected: number | null; identify: (row: T) => number;
-    render: (row: T) => ReactNode; choose: (id: number) => void; onTreeKey?: (key: string, row: T) => void;
-    activate?: () => void;
-    tree?: boolean; reveal?: { id: number; request: number } | null }) {
+    render: (row: T, focused: boolean, focus: (id: number) => void) => ReactNode; choose: (id: number) => void;
+    onTreeKey?: (key: string, row: T) => number | void; tree?: boolean; reveal?: { id: number; request: number } | null;
+    highlight?: (id: number) => void; hover?: (id: number | null) => void;
+    scroll?: RefObject<{ tree: number; search: number }>; scrollKey?: "tree" | "search";
+    header?: ReactNode; contentWidth?: number; horizontal?: RefObject<number>; indent?: (row: T) => number }) {
   const parent = useRef<HTMLDivElement>(null);
   const lastReveal = useRef(0);
+  const [focused, focus] = useState<number | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const scrollFrame = useRef(0);
+  const headerHeight = header ? 28 : 0;
   const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => parent.current, estimateSize: () => estimate,
-    getItemKey: index => identify(rows[index]), overscan: 8 });
-  const index = rows.findIndex(row => identify(row) === selected);
-  if (reveal && reveal.request !== lastReveal.current) {
-    const revealIndex = rows.findIndex(row => identify(row) === reveal.id);
-    if (revealIndex !== -1) {
-      lastReveal.current = reveal.request;
-      requestAnimationFrame(() => virtual.scrollToIndex(revealIndex, { align: "auto" }));
-    }
+    getItemKey: index => identify(rows[index]), initialOffset: () => scrollKey ? scroll?.current[scrollKey] ?? 0 : 0,
+    scrollMargin: headerHeight, scrollPaddingStart: headerHeight, overscan: 8 });
+  const focusIndex = focused === null ? -1 : rows.findIndex(row => identify(row) === focused);
+  const index = focusIndex >= 0 ? focusIndex : rows.findIndex(row => identify(row) === selected);
+  function showIndent(row: T) {
+    const view = parent.current;
+    if (!view || !indent) return;
+    const left = indent(row);
+    const columns = view.querySelector(".tree-columns");
+    const pinned = (columns?.children[1]?.getBoundingClientRect().width ?? 0) + (columns?.children[2]?.getBoundingClientRect().width ?? 0);
+    const visibleWidth = view.clientWidth - pinned;
+    if (left < view.scrollLeft) view.scrollLeft = Math.max(0, left - 30);
+    else if (left + 150 > view.scrollLeft + visibleWidth) view.scrollLeft = left + 150 - visibleWidth;
   }
+  useLayoutEffect(() => {
+    if (parent.current && horizontal) parent.current.scrollLeft = horizontal.current;
+  }, [horizontal]);
+  useLayoutEffect(() => {
+    if (!reveal || reveal.request === lastReveal.current) return;
+    const row = rows.findIndex(row => identify(row) === reveal.id);
+    if (row < 0) return;
+    lastReveal.current = reveal.request;
+    focus(reveal.id);
+    virtual.scrollToIndex(row, { align: "auto" });
+    showIndent(rows[row]);
+    parent.current?.focus({ preventScroll: true });
+  }, [identify, reveal, rows, virtual]);
+  useLayoutEffect(() => () => { cancelAnimationFrame(scrollFrame.current); hover?.(null); }, [hover]);
+
   function onKey(event: KeyboardEvent<HTMLDivElement>) {
     if (event.target !== event.currentTarget || rows.length === 0) return;
     const { key } = event;
-    if (key === "Enter") {
+    if (key === "Enter" || (key === " " && highlight)) {
       event.preventDefault();
-      if (index >= 0 && activate) activate();
-      else choose(identify(rows[Math.max(0, index)]));
+      const id = identify(rows[Math.max(0, index)]);
+      if (key === " ") highlight?.(id); else choose(id);
       return;
     }
     if (onTreeKey && (key === "ArrowLeft" || key === "ArrowRight") && index >= 0) {
       event.preventDefault();
-      onTreeKey(key, rows[index]);
+      const target = onTreeKey(key, rows[index]);
+      if (target !== undefined) {
+        focus(target);
+        const next = rows.findIndex(row => identify(row) === target);
+        if (next >= 0) { virtual.scrollToIndex(next, { align: "auto" }); showIndent(rows[next]); }
+      }
       return;
     }
     const next = key === "ArrowDown" ? Math.min(index + 1, rows.length - 1) : key === "ArrowUp" ? Math.max(index - 1, 0)
       : key === "Home" ? 0 : key === "End" ? rows.length - 1 : -1;
     if (next < 0) return;
-    event.preventDefault(); choose(identify(rows[next])); virtual.scrollToIndex(next, { align: "auto" });
+    event.preventDefault();
+    if (tree) focus(identify(rows[next])); else choose(identify(rows[next]));
+    virtual.scrollToIndex(next, { align: "auto" });
+    showIndent(rows[next]);
   }
   const activeShown = index >= 0 && virtual.getVirtualItems().some(item => item.index === index);
   const rowHeight = estimate;
-  return <div ref={parent} className="virtual is-scroll" tabIndex={0} role={tree ? "tree" : "listbox"} aria-label={name}
-    aria-activedescendant={activeShown ? `${name}-${selected}` : undefined} onKeyDown={onKey}>
-    <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
-      {virtual.getVirtualItems().map(item => <div key={item.key} style={{
-        position: "absolute", insetInline: 0, top: 0, height: rowHeight, transform: `translateY(${item.start}px)`,
-      }}>{render(rows[item.index])}</div>)}
+  return <div ref={parent} className={`virtual is-scroll${tree ? " tree-viewport" : ""}`} tabIndex={0} role={tree ? "tree" : "listbox"} aria-label={name}
+    aria-activedescendant={activeShown ? `${name}-${identify(rows[index])}` : undefined} onKeyDown={onKey}
+    onPointerMove={hover ? event => { pointer.current = { x: event.clientX, y: event.clientY }; } : undefined}
+    onPointerLeave={hover ? () => { pointer.current = null; hover(null); } : undefined}
+    onScroll={scrollKey ? event => {
+      if (scroll) scroll.current[scrollKey] = event.currentTarget.scrollTop;
+      if (horizontal) horizontal.current = event.currentTarget.scrollLeft;
+      cancelAnimationFrame(scrollFrame.current);
+      scrollFrame.current = requestAnimationFrame(() => {
+        if (!pointer.current) return;
+        const { x, y } = pointer.current;
+        const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-element]");
+        hover?.(row && parent.current?.contains(row) ? Number(row.dataset.element) : null);
+      });
+    } : undefined}>
+    <div style={{ minWidth: contentWidth }}>
+      {header}
+      <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
+        {virtual.getVirtualItems().map(item => <div key={item.key} style={{
+          position: "absolute", insetInline: 0, top: item.start - headerHeight, height: rowHeight,
+        }}>{render(rows[item.index], item.index === index, focus)}</div>)}
+      </div>
     </div>
   </div>;
 }
@@ -173,14 +266,20 @@ export function Badge({ state }: { state: string }) {
   return <span className={`badge state-${state.toLowerCase().replaceAll(" ", "-")}`}>{state}</span>;
 }
 
-export function FiltersPopover({ filters, change, kinds, windows, reset }: {
+export function FreshnessMark({ label }: { label: string }) {
+  return <span className="freshness-mark" role="img" aria-label={label} title={label}>*</span>;
+}
+
+export function FiltersPopover({ filters, change, kinds, windows, reset, mode, setMode }: {
   filters: Filters; change: (value: Filters) => void; kinds: string[]; windows: ElementRow[]; reset: () => void;
+  mode: Preferences["matchMode"]; setMode: (mode: Preferences["matchMode"]) => void;
 }) {
   const [typeQuery, setTypeQuery] = useState("");
   const count = Number(filters.field !== "both") + Number(filters.types.length > 0) + Number(filters.windows.length > 0)
-    + Number(filters.freshness !== "all") + Number(filters.visibility !== "all");
-  return <details className="filters"><summary>Filters{count > 0 ? ` · ${count}` : ""}</summary>
+    + Number(filters.freshness !== "all") + Number(filters.visibility !== "all") + Number(mode === "exact");
+  return <details className="filters"><summary><Icon name="filter"/>Filters{count > 0 && <span className="tracking-count">{count}</span>}</summary>
     <div className="filter-content">
+      <label>Match mode<select value={mode} onChange={event => setMode(event.target.value as Preferences["matchMode"])}><option value="fuzzy">Fuzzy</option><option value="exact">Exact</option></select></label>
       <label>Search field<select value={filters.field} onChange={event => change({ ...filters, field: event.target.value as Filters["field"] })}>
         <option value="both">Name and AutomationId</option><option value="name">Name only</option><option value="aid">AutomationId only</option>
       </select></label>
@@ -206,98 +305,116 @@ export function FiltersPopover({ filters, change, kinds, windows, reset }: {
 }
 
 export function ElementPanelMenu({ actions }: { actions: Actions }) {
-  return <Menu.Root><Menu.Trigger aria-label="Element actions" className="icon-button">⋯</Menu.Trigger>
+  return <Menu.Root><Menu.Trigger aria-label="Element actions" className="icon-button"><Icon name="more"/></Menu.Trigger>
     <Menu.Portal><Menu.Content className="menu-content" align="end" sideOffset={4}>
-      <MenuItems names={["highlight", "hold", "reveal", "inspect", "branch", "watch", "unwatch", "copyName", "copyAid"]} actions={actions}/>
+      <MenuItems names={["highlight", "reveal", "inspect", "branch", "copyName", "copyAid"]} actions={actions}/>
     </Menu.Content></Menu.Portal>
   </Menu.Root>;
 }
 
-export function TreeItem({ row, selected, select, toggle, onContext, state }: {
-  row: TreeRow; selected: boolean; select: () => void; toggle: () => void; onContext: (x: number, y: number) => void; state?: string;
+export function TreeItem({ row, selected, focused, checked, disabled, context, searching, fullIds, select, toggle, hover, highlight, reveal, onContext, state }: {
+  row: TreeRow; selected: boolean; focused: boolean; checked: boolean; disabled: boolean; context: string; searching: boolean;
+  fullIds: boolean; select: () => void; toggle: () => void; highlight: () => void; hover: (id: number | null) => void;
+  reveal: () => void; onContext: (x: number, y: number) => void; state?: string;
 }) {
   const [element] = row.entry;
-  return <div role="treeitem" aria-expanded={row.hasChildren ? row.expanded : undefined} aria-selected={selected} aria-level={row.depth + 1}
-    className={`tree-row ${selected ? "active" : ""}`} id={`Tree-${element.id}`} style={{ paddingInlineStart: 8 + row.depth * 16 }}
-    onClick={event => { event.currentTarget.closest<HTMLDivElement>(".virtual")?.focus(); select(); }}
-    onContextMenu={event => { event.preventDefault(); select(); onContext(event.clientX, event.clientY); }}
-    title={label(element)}>
-    {row.hasChildren ? <button tabIndex={-1} className="tree-toggle" aria-label={row.expanded ? "Collapse" : "Expand"}
-      onClick={event => { event.stopPropagation(); toggle(); }}>{row.expanded ? "⌄" : "›"}</button> : <span className="tree-spacer"/>}
-    <span className="node-glyph" aria-hidden>{row.depth === 0 ? "▣" : "◇"}</span>
-    <span className="truncate">{label(element)}</span>{state && <Badge state={state}/>}
-  </div>;
-}
-
-export function ResultItem({ row, selected, select, highlight, open, context, state, fullIds }: {
-  row: ElementRow; selected: boolean; select: () => void; highlight: () => void; open: (x: number, y: number) => void;
-  context: string; state?: string; fullIds: boolean;
-}) {
-  return <div role="option" aria-selected={selected} id={`Results-${row.id}`} className={`result-row ${selected ? "active" : ""}`}
-    onClick={event => { event.currentTarget.closest<HTMLDivElement>(".virtual")?.focus(); select(); }}
-    onDoubleClick={highlight} onContextMenu={event => { event.preventDefault(); select(); open(event.clientX, event.clientY); }}>
-    <div className="result-symbol" aria-hidden>◇</div>
-    <div className="result-copy"><div className="result-main"><strong className="truncate" title={label(row)}>{label(row)}</strong>
-      <span className="type-chip">{row.control_type || "Unknown type"}</span>{state && <Badge state={state}/>}</div>
-      <div className="result-sub truncate" title={[row.automation_id, context].filter(Boolean).join(" · ")}>
-        {row.automation_id && <code className={fullIds ? "full-aid" : ""}>{row.automation_id}</code>}
-        <span className="quiet">{context}</span>
-      </div>
+  const identity = label(element);
+  const guides = treeGuides(row.depth);
+  return <div role="treeitem" aria-expanded={row.hasChildren ? row.expanded : undefined} aria-selected={selected} aria-checked={checked} aria-level={row.depth + 1}
+    aria-label={[identity, element.control_type ?? "Unknown type", state].filter(Boolean).join(", ")} className={`tree-row ${selected ? "active" : ""}`}
+    id={`Elements-${element.id}`} data-element={element.id} data-keyboard={focused}
+    onPointerEnter={event => { if (event.pointerType !== "touch") hover(element.id); }} onPointerLeave={() => hover(null)}
+    onClick={event => { event.currentTarget.closest<HTMLDivElement>(".virtual")?.focus({ preventScroll: true }); select(); }}
+    onDoubleClick={row.hasChildren ? toggle : undefined}
+    onContextMenu={event => { event.preventDefault(); select(); onContext(event.clientX, event.clientY); }}>
+    <div className="tree-identity" style={{ "--indent": `${treeIndent(row.depth)}px` } as CSSProperties}>
+      {!searching && row.depth > 0 && <span className="indent-guides" aria-hidden style={{ "--last-step": `${guides.step}px`, "--guide-offset": `${guides.offset}px` } as CSSProperties}>
+        <span className="guide-full" style={{ width: guides.full }}/><span className="guide-compact" style={{ width: guides.compact }}/>
+      </span>}
+      {!searching && (row.hasChildren ? <button tabIndex={-1} className="tree-toggle" aria-label={`${row.expanded ? "Collapse" : "Expand"} ${identity}`}
+        onDoubleClick={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); toggle(); }}><Icon name={row.expanded ? "down" : "right"}/></button> : <span className="tree-spacer"/>)}
+      <TypeIcon type={element.control_type}/><span className="truncate" title={identity}>{identity}</span>
+      {searching && element.automation_id && element.automation_id !== identity && <code className={`tree-context truncate ${fullIds ? "full" : ""}`} title={element.automation_id}>{element.automation_id}</code>}
+      {searching && context && <span className="tree-context truncate" title={context}>{context}</span>}
+      {state === "Possibly stale" ? <FreshnessMark label={state}/> : state && <span className="tree-freshness quiet">{state}</span>}
     </div>
+    <div className="tree-type"><span className="truncate">{element.control_type ?? "Unknown"}</span>{searching && <button className="icon-button" title="Reveal in tree" aria-label={`Reveal ${identity} in tree`}
+      onClick={event => { event.stopPropagation(); reveal(); }}><Icon name="reveal"/></button>}</div>
+    <label className="check-hit" title={`Highlight ${identity}`} onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
+      <input tabIndex={-1} type="checkbox" aria-label={`Highlight ${identity}`} checked={checked} disabled={disabled} onChange={event => {
+        event.currentTarget.closest<HTMLDivElement>(".virtual")?.focus({ preventScroll: true }); highlight();
+      }}/>
+    </label>
   </div>;
 }
 
-export function DetailPanel({ row, context, state, details, error, loading, actions, selectedProperty, setProperty,
-  watch, updates, startWatch, refreshPatterns }: {
-  row: ElementRow | null; context: string; state?: string; details: Inspection | null; error: string; loading: boolean;
-  actions: Actions; selectedProperty: string; setProperty: (value: string) => void;
-  watch?: WatchInfo; updates: WatchUpdate[]; startWatch: (fields: string) => void; refreshPatterns: () => void;
+export function DetailPanel({ row, context, state, error, loading, actions, values, updates, setProperty, copy }: {
+  row: ElementRow | null; context: string; state?: string; error: string; loading: boolean;
+  actions: Actions; values?: WatchValues; updates: WatchUpdate[];
+  setProperty: (value: string) => void; copy: (value: string | null) => void;
 }) {
-  const [watchFields, setWatchFields] = useState("");
-  const [watchOpen, setWatchOpen] = useState(false);
-  const simple: [string, string | null][] = details && row ? [
-    ["Name", details.element.name], ["AutomationId", details.element.automation_id], ["Control type", details.element.control_type],
-    ...details.properties,
-  ] : row ? [["Name", row.name], ["AutomationId", row.automation_id], ["Control type", row.control_type]] : [];
-  return <section className="panel details-panel" aria-labelledby="details-title">
-    <header className="panel-header"><h2 id="details-title">Details</h2><div className="tools">
-      <ActionButton action={actions.highlight} className="icon-button">◎</ActionButton>
-      <ActionButton action={actions.inspect} className="icon-button">↻</ActionButton><ElementPanelMenu actions={actions}/>
+  const [tab, setTab] = useState<"properties" | "changes">("properties");
+  const regular: [string, string, string | null][] = row ? [
+    ["name", "Name", row.name], ["automationid", "AutomationId", row.automation_id], ["controltype", "Control type", row.control_type],
+  ] : [];
+  const supported = values?.get("supported patterns")?.value?.split(/,\s*/) ?? [];
+  const patterns = new Map(supported.map(pattern => [pattern, [] as [string, string][]]));
+  const reserved = new Set(["name", "automationid", "controltype", "supported patterns", "availability"]);
+  if (values?.has("isoffscreen")) reserved.add("visible");
+  for (const [key, field] of values ?? []) {
+    if (reserved.has(key)) continue;
+    const match = /^(.+?)Pattern(\d*)\.(.+)$/.exec(field.name);
+    const group = key === "selected" ? patterns.get("SelectionItem") : match ? patterns.get(match[1] + match[2]) : undefined;
+    if (group) group.push([key, match?.[3] ?? "IsSelected"]);
+    else regular.push([key, field.name, null]);
+  }
+  function propertyRow(key: string, name: string, initial: string | null, nested = false) {
+    const live = values?.get(key.toLowerCase());
+    const value = live === undefined ? initial : live.value;
+    const changed = live?.change !== undefined;
+    return <div className={`property-row ${nested ? "pattern-field" : ""}`} key={key}>
+      <span className="truncate" title={live?.name ?? name}>{name}</span>
+      <span className="property-value">
+        {changed && live.at && Date.now() - live.at < 950 && <span className="value-flash" key={live.change} aria-hidden/>}
+        <button className="value-text mono truncate" title={value ?? "Unavailable"} onFocus={() => setProperty(value ?? "")}
+          onClick={() => copy(value)}>{value ?? "Unavailable"}</button>
+        {changed && <span className="change-marker" role="img" title={`Changed from ${live.previous ?? "Unavailable"}`} aria-label="Value changed"/>}
+      </span>
+    </div>;
+  }
+  return <section className="details-panel" aria-labelledby="details-title">
+    <header className="panel-header"><h2 id="details-title">Details{loading && <FreshnessMark label="Reading live properties"/>}</h2><div className="tools">
+      <ActionButton action={actions.inspect} className="icon-button"><Icon name="refresh"/></ActionButton><ElementPanelMenu actions={actions}/>
+      <button aria-label="Close details" title="Close details" className="icon-button" onClick={actions.details.run}><Icon name="close"/></button>
     </div></header>
-    {!row ? <div className="empty detail-empty">Select an element to view its properties.</div> : <div className="detail-scroll" key={row.id}>
+    {!row ? <div className="empty detail-empty">Select an element to see its properties.</div> : <>
       <div className="element-identity">
-        <div className="element-type"><span className="node-glyph" aria-hidden>◇</span>{row.control_type ?? "Unknown type"}{state && <Badge state={state}/>}</div>
-        <h2>{label(row)}</h2><div className="identity-id mono">{row.automation_id || "No AutomationId"} <span>· [#{row.id}]</span></div>
-        {context && <p className="quiet">{context}</p>}
+        <span className="identity-icon"><TypeIcon type={row.control_type}/></span>
+        <div className="identity-name"><strong className="truncate" title={label(row)}>{label(row)}</strong>
+          <div className="element-type"><span>{row.control_type ?? "Unknown type"} · <code>#{row.id}</code></span>
+            {state === "Possibly stale" ? <FreshnessMark label={state}/> : state && <Badge state={state}/>}</div>
+          {context && <p className="quiet truncate" title={context}>{context}</p>}</div>
       </div>
-      <div className="detail-actions"><ActionButton action={actions.hold}/><ActionButton action={actions.watch}/>
-        <button onClick={() => setWatchOpen(value => !value)} aria-expanded={watchOpen}>Watch fields</button></div>
-      {watchOpen && <form className="watch-form" onSubmit={event => { event.preventDefault(); startWatch(watchFields); setWatchOpen(false); }}>
-        <label>Fields<input value={watchFields} onChange={event => setWatchFields(event.target.value)} placeholder="bounds, selected, visible"/></label>
-        <button type="submit" disabled={actions.watch.disabled}>Start watch</button></form>}
+      <div className="detail-tabs" aria-label="Detail view">
+        <button aria-pressed={tab === "properties"} onClick={() => setTab("properties")}>Properties</button>
+        <button aria-pressed={tab === "changes"} onClick={() => setTab("changes")}>Recent changes{updates.length > 0 && <span> {updates.reduce((total, update) => total + update.changes.length, 0)}</span>}</button>
+      </div>
       {error && <p className="inline-error" role="status">{error}</p>}
-      {loading && <p className="inline-status" role="status">Reading live properties…</p>}
-      <section className="detail-section"><h3>Properties</h3>
-        <dl className="properties">{simple.map(([name, value]) => <div key={name} className={selectedProperty && selectedProperty === value ? "focused-property" : ""}>
-          <dt title={name}>{name}</dt><dd><button type="button" title={value ?? "Unavailable"} onFocus={() => setProperty(value ?? "")}
-            onClick={() => setProperty(value ?? "")}>{value ?? "Unavailable"}</button></dd>
-        </div>)}</dl>
-      </section>
-      <details className="detail-section" onToggle={event => { if (event.currentTarget.open && !details) refreshPatterns(); }}>
-        <summary>Supported patterns {details ? <span className="quiet">{details.patterns.length}</span> : null}</summary>
-        {details && <ul className="patterns">{details.patterns.length ? details.patterns.map(pattern => <li key={pattern}>{pattern}</li>) : <li className="quiet">No supported patterns reported.</li>}</ul>}
-      </details>
-      <details className="detail-section"><summary>Diagnostics</summary><dl className="properties">
-        <div><dt>Last validation</dt><dd>{timestamp(details?.element.validated_at ?? row.validated_at)}</dd></div>
-        <div><dt>Indexed</dt><dd>{timestamp(row.discovered_at)}</dd></div>
-      </dl></details>
-      <details className="detail-section" open={!!watch}><summary>Watch updates {watch && <span className="quiet">{watch.available ? "Active" : "Unavailable"}</span>}</summary>
-        {watch && <div className="watch-header"><span>{watch.options.fields.join(", ") || "All properties"}</span><ActionButton action={actions.unwatch}/></div>}
-        {updates.length ? <ul className="watch-log">{updates.map((update, index) => <li key={index}>{update.changes.map(change =>
-          <div key={change.field}><strong>{change.field}</strong><span>{change.previous ?? "Unavailable"} → {change.current ?? "Unavailable"}</span></div>)}</li>)}</ul>
-          : <p className="quiet section-copy">{watch ? "Waiting for changes." : "Start a watch to see changes to this element."}</p>}
-      </details>
-    </div>}
+      <div className="detail-scroll" key={`${row.id}-${tab}`}>
+        {tab === "properties" ? <>
+          <div className="property-head"><span>Property</span><span>Value</span></div>
+          {regular.map(([key, name, value]) => propertyRow(key, name, value))}
+          {values && <><div className="property-head pattern-heading"><strong>Supported patterns</strong>{!patterns.size && <span>None reported</span>}</div>
+            {Array.from(patterns, ([name, fields]) => <details className="pattern" key={name}>
+              <summary className="property-row"><span className="pattern-name"><Icon name="right"/>{name}</span>
+                <span className="quiet">{fields.length ? `${fields.length} ${fields.length === 1 ? "value" : "values"}` : "Supported"}</span></summary>
+              {fields.length ? fields.map(([key, label]) => propertyRow(key, label, null, true)) : <p className="pattern-empty quiet">This pattern exposes no readable values.</p>}
+            </details>)}</>}
+        </> : updates.length ? <ul className="watch-log">{updates.slice().reverse().map((update, index) => <li key={updates.length - index}>
+          {update.changes.map(change => <div key={change.field}><strong>{change.field}</strong><span><s>{change.previous ?? "Unavailable"}</s><Icon name="right"/><code>{change.current ?? "Unavailable"}</code></span></div>)}
+        </li>)}</ul> : <p className="empty">No watched properties have changed.</p>}
+      </div>
+    </>}
   </section>;
 }
 
@@ -321,31 +438,34 @@ export function SettingsPage({ value, change, close, reset, saveError, retry }: 
     <header className="page-header"><h1 tabIndex={-1}>Settings</h1><button onClick={close}>Done</button></header>
     {saveError && <div className="inline-error" role="alert">{saveError} <button onClick={retry}>Retry saving</button></div>}
     <div className="setting-grid">
-      <section className="panel setting-group"><h2>General</h2>
+      <section className="setting-group"><h2>General</h2>
         {toggle("restoreWindow", "Restore window size and position")}{toggle("restorePanels", "Restore panel layout")}
         {toggle("confirmDisconnect", "Confirm before disconnecting")}{toggle("restoreTargetPicker", "Remember target picker filters")}
       </section>
-      <section className="panel setting-group"><h2>Search</h2>
+      <section className="setting-group"><h2>Search</h2>
         {select("matchMode", "Default match mode", [["fuzzy", "Fuzzy"], ["exact", "Exact"]])}
         {select("searchField", "Default search field", [["both", "Name and AutomationId"], ["name", "Name"], ["aid", "AutomationId"]])}
         {select("sort", "Default sort", sortOptions)}{toggle("fullIds", "Show full AutomationIds")}
       </section>
-      <section className="panel setting-group"><h2>Discovery and freshness</h2>
+      <section className="setting-group"><h2>Discovery and freshness</h2>
         {toggle("background", "Background discovery")}{toggle("events", "Event-driven refresh")}
         {select("treeView", "UI Automation tree", [["raw", "Raw view"], ["control", "Control view"]])}
         {number("reconcileMin", "Minimum reconciliation interval (s)", 86400)}
         {number("reconcileMax", "Maximum reconciliation interval (s)", 86400)}
         <p className="quiet section-copy">Raw view includes the broadest exposed hierarchy. Control view focuses on interactive controls. Some virtualized elements appear when the target realizes them.</p>
       </section>
-      <section className="panel setting-group"><h2>Highlighting</h2>
+      <section className="setting-group"><h2>Highlighting</h2>
         <label className="setting-row"><span>Border color</span><input type="color" value={value.highlightColor}
           onChange={event => change({ highlightColor: event.target.value })}/></label>
         {number("highlightThickness", "Border thickness (px)", 12)}{toggle("highlightLabels", "Show element ID label")}
-        {toggle("autoHighlight", "Highlight selected items automatically")}
-        <div className="highlight-preview"><span style={{ borderColor: value.highlightColor, borderWidth: value.highlightThickness }}>
-          {value.highlightLabels && <small style={{ backgroundColor: value.highlightColor }}>#17</small>}Preview</span></div>
+        {toggle("autoHighlight", "Preview an outline when opening an element")}
+        <div className="highlight-preview" aria-label="Highlight preview">
+          <span className="hover-preview" style={{ borderWidth: value.highlightThickness }}>Hovered</span>
+          <span className="selected-preview" style={{ borderColor: value.highlightColor, borderWidth: value.highlightThickness }}>
+            {value.highlightLabels && <span className="preview-label" style={{ backgroundColor: value.highlightColor }}>#17</span>}Checked</span>
+        </div>
       </section>
-      <section className="panel setting-group"><h2>Appearance</h2>
+      <section className="setting-group"><h2>Appearance</h2>
         {select("theme", "Theme", [["dark", "Dark"], ["light", "Light"], ["system", "Follow system"]])}
         <label className="setting-row"><span>Text size</span><select value={value.textScale} onChange={event => change({ textScale: Number(event.target.value) })}>
           <option value={100}>System default</option><option value={112}>112%</option><option value={125}>125%</option>
@@ -372,21 +492,21 @@ export function DiagnosticsPage({ data, status, target, treeView, error, close, 
       <button disabled={!data} onClick={copy}>Copy diagnostics</button><button disabled={!logs.length} onClick={clear}>Clear displayed events</button>
       <button onClick={close}>Done</button></div></header>
     {error && <div className="inline-error" role="status">{error}</div>}
-    <section className="panel diagnostic-summary">
+    <section className="diagnostic-summary" aria-label="Session summary">
       <div><span>Target</span><strong>{target?.name ?? "No target"}</strong></div>
       <div><span>Tree view</span><strong>{treeView === "control" ? "Control" : "Raw"}</strong></div>
       <div><span>Discovery</span><strong>{status?.paused ? "Paused" : status?.connection ?? "Idle"}</strong></div>
       <div><span>Reconciled</span><strong>{timestamp(data?.last_reconciled)}</strong></div>
       <div><span>Events</span><strong>{status?.event_warning ? "Subscription issue" : target ? "See settings" : "Idle"}</strong></div>
     </section>
-    <div className="metrics">{[
+    <div className="metrics" aria-label="Indexing metrics">{[
       ["Indexed elements", status?.indexed ?? 0], ["Pending jobs", status?.pending ?? 0],
       ["Recent scan", seconds(data?.scan_step.last)], ["Event count", data?.events ?? 0],
-    ].map(([name, value]) => <div className="panel metric" key={name}><span>{name}</span><strong>{value}</strong></div>)}</div>
+    ].map(([name, value]) => <div className="metric" key={name}><span>{name}</span><strong>{value}</strong></div>)}</div>
     <section className="panel event-panel"><header className="panel-header"><h2>Event log</h2><div className="tools">
       <select aria-label="Severity" value={severity} onChange={event => setSeverity(event.target.value)}>
         <option>All</option><option>Error</option><option>Warning</option><option>Info</option>
-      </select><input aria-label="Search events" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search events"/>
+      </select><div className="search-field"><Icon name="search"/><input aria-label="Search events" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search events"/></div>
     </div></header>
       <div className="log-row headings" aria-hidden><span>Time</span><span>Severity</span><span>Area</span><span>Message</span></div>
       {logs.length ? <VirtualRows rows={logs} estimate={36} name="DiagnosticEvents" selected={selection} identify={entry => entry.id}

@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
     Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, Request, Scope,
-    SearchFilter, Session, Status, Target, TreeView, WatchOptions,
+    SearchFilter, Session, Status, Target, TreeView, WatchOptions, WatchStream,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -110,6 +111,7 @@ impl Preferences {
             rgb: [(color >> 16) as u8, (color >> 8) as u8, color as u8],
             thickness: self.highlight_thickness,
             labels: self.highlight_labels,
+            reduce_motion: self.reduce_motion,
         })
     }
 }
@@ -118,7 +120,14 @@ pub struct Desktop {
     backend: Mutex<Backend>,
     catalog: Mutex<Catalog>,
     preferences: Mutex<Preferences>,
+    watch_streams: Mutex<BTreeMap<u64, WatchRelay>>,
     path: PathBuf,
+}
+
+struct WatchRelay {
+    session: u64,
+    request: u64,
+    stream: WatchStream,
 }
 
 #[derive(Default)]
@@ -150,6 +159,7 @@ impl Desktop {
             backend: Mutex::new(backend),
             catalog: Mutex::new(Catalog::default()),
             preferences: Mutex::new(preferences),
+            watch_streams: Mutex::new(BTreeMap::new()),
             path,
         })
     }
@@ -183,8 +193,36 @@ fn pulse_for(session: &Session) -> Pulse {
 }
 
 pub fn start_events(app: AppHandle) {
+    let relay = app.clone();
+    std::thread::spawn(move || {
+        while relay.get_webview_window("main").is_some() {
+            let mut updates = Vec::new();
+            relay
+                .state::<Desktop>()
+                .watch_streams
+                .lock()
+                .unwrap()
+                .retain(|_, watch| {
+                    if !watch.stream.is_active() {
+                        return false;
+                    }
+                    for update in watch.stream.updates.try_iter() {
+                        updates.push((watch.session, watch.request, update));
+                    }
+                    true
+                });
+            for (session, watcher, update) in updates {
+                let _ = relay.emit(
+                    "watch-change",
+                    serde_json::json!({ "session": session, "watcher": watcher, "update": update }),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
     std::thread::spawn(move || {
         let mut previous = None;
+        let mut previous_highlights = None;
         while app.get_webview_window("main").is_some() {
             let session = app
                 .state::<Desktop>()
@@ -197,6 +235,13 @@ pub fn start_events(app: AppHandle) {
             if current != previous {
                 let _ = app.emit("inspector-pulse", &current);
                 previous = current;
+            }
+            let highlights = session
+                .as_ref()
+                .map(|session| (session.id(), session.highlight_status()));
+            if highlights != previous_highlights {
+                let _ = app.emit("highlight-status", &highlights);
+                previous_highlights = highlights;
             }
             std::thread::sleep(Duration::from_millis(180));
         }
@@ -255,12 +300,27 @@ pub fn attach(state: State<Desktop>, key: String) -> Result<Pulse> {
         .get(index)
         .cloned()
         .ok_or("The target is unavailable.")?;
-    state
-        .backend
-        .lock()
-        .unwrap()
-        .attach(target)
-        .map(|session| pulse_for(&session))
+    let mut backend = state.backend.lock().unwrap();
+    backend.validate_target(&target)?;
+    backend.attach(target).map(|session| pulse_for(&session))
+}
+
+#[tauri::command]
+pub fn set_highlights(
+    state: State<Desktop>,
+    session: u64,
+    revision: u64,
+    selected: BTreeSet<u64>,
+    hover: Option<u64>,
+) -> Result<()> {
+    let backend = state.backend.lock().unwrap();
+    if backend
+        .session()
+        .is_none_or(|active| active.id() != session)
+    {
+        return Err("The target session changed.".into());
+    }
+    backend.set_highlights(revision, selected, hover)
 }
 
 #[tauri::command]
@@ -419,22 +479,22 @@ pub async fn act(app: AppHandle, session: u64, action: Action) -> Result<ActionR
         .await
         .map_err(|e| e.to_string())??;
     app.state::<Desktop>().session(session)?;
-    if let Some(stream) = stream {
-        let relay = app.clone();
-        std::thread::spawn(move || {
-            while stream.is_active() && relay.get_webview_window("main").is_some() {
-                match stream.updates.recv_timeout(Duration::from_millis(150)) {
-                    Ok(update) if stream.is_active() => {
-                        let _ = relay.emit(
-                            "watch-change",
-                            serde_json::json!({ "session": session, "update": update }),
-                        );
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    _ => {}
-                }
-            }
-        });
+    if let (Some(stream), LiveReply::Watching(info)) = (stream, &result) {
+        let state = app.state::<Desktop>();
+        let mut streams = state.watch_streams.lock().unwrap();
+        if streams
+            .get(&info.element)
+            .is_none_or(|previous| previous.request < id)
+        {
+            streams.insert(
+                info.element,
+                WatchRelay {
+                    session,
+                    request: id,
+                    stream,
+                },
+            );
+        }
     }
     Ok(ActionResponse {
         session,

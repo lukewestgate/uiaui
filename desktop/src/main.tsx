@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, arrangeRows, defaults, filtersFor, flattenTree, label, timestamp,
-  type Diagnostic, type ElementRow, type Entry, type Filters, type Inspection, type LiveAction,
-  type Preferences, type Pulse, type Scope, type Target, type WatchEvent, type WatchInfo, type WatchUpdate } from "./model";
-import { ActionButton, Badge, DetailPanel, DiagnosticsPage, ElementPanelMenu, FiltersPopover, Menubar, ResultItem,
-  SettingsPage, TargetPicker, TreeItem, VirtualRows, sortOptions, type Actions } from "./views";
+  type Diagnostic, type ElementRow, type Entry, type Filters, type LiveAction,
+  type Preferences, type Pulse, type Scope, type Target } from "./model";
+import { ActionButton, Badge, DetailPanel, DiagnosticsPage, ElementPanelMenu, FiltersPopover, FreshnessMark, Menubar,
+  SettingsPage, TargetPicker, TargetSwitcher, HighlightsMenu, TreeItem, VirtualRows, sortOptions, type Actions } from "./views";
+import { Icon } from "./icons";
+import { useLiveDetails } from "./live-details";
+import { treeIndent, treeMinWidth } from "./tree-layout";
 import "./styles.css";
 
 type Page = "targets" | "inspector" | "settings" | "diagnostics";
@@ -37,6 +40,8 @@ function App() {
   const [choice, setChoice] = useState<string | null>(null);
   const [target, setTarget] = useState<Target | null>(null);
   const [targetsLoading, setTargetsLoading] = useState(false);
+  const [attaching, setAttaching] = useState(false);
+  const attachPending = useRef(false);
   const [targetsError, setTargetsError] = useState("");
   const [notice, setNotice] = useState("");
   const [dialog, setDialog] = useState<Prompt | null>(null);
@@ -44,33 +49,34 @@ function App() {
   const session = useRef<number | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [expanded, setExpanded] = useState(new Set<number>());
+  const treeHorizontal = useRef(0);
+  const treeScroll = useRef({ tree: 0, search: 0 });
   const [selected, setSelected] = useState<number | null>(null);
   const selectedId = useRef<number | null>(null);
   const [retained, setRetained] = useState<ElementRow | null>(null);
   const [reveal, setReveal] = useState<{ id: number; request: number } | null>(null);
-  const [side, setSide] = useState<"tree" | "details" | "none">("details");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState<Filters>(filtersFor(defaults.searchField));
   const [mode, setMode] = useState(defaults.matchMode);
   const [sort, setSort] = useState(defaults.sort);
   const [ranking, setRanking] = useState<number[]>([]);
   const searchInput = useRef<HTMLInputElement>(null);
-  const [reading, setReading] = useState(false);
-  const [inspection, setInspection] = useState<Inspection | null>(null);
-  const [inspectionError, setInspectionError] = useState("");
   const [property, setProperty] = useState("");
   const [visibility, setVisibility] = useState(new Map<number, boolean>());
   const [unavailable, setUnavailable] = useState(new Set<number>());
-  const [held, setHeld] = useState<number | null>(null);
-  const [visibleHighlight, setVisibleHighlight] = useState<number | null>(null);
-  const highlightVersion = useRef(0);
-  const [watches, setWatches] = useState(new Map<number, WatchInfo>());
-  const [updates, setUpdates] = useState(new Map<number, WatchUpdate[]>());
+  const [checked, setChecked] = useState(new Map<number, ElementRow>());
+  const checkedRef = useRef(new Map<number, ElementRow>());
+  const hoverId = useRef<number | null>(null);
+  const previewId = useRef<number | null>(null);
+  const previewTimer = useRef(0);
+  const highlightRevision = useRef(0);
+  const highlightFrame = useRef(0);
+  const highlightEnabled = useRef(false);
+  const [highlightStatus, setHighlightStatus] = useState<Record<string, string>>({});
   const [diagnostics, setDiagnostics] = useState<Diagnostic | null>(null);
   const [diagnosticsError, setDiagnosticsError] = useState("");
   const [hiddenLogThrough, setHiddenLogThrough] = useState(0);
   const [context, setContext] = useState<{ x: number; y: number } | null>(null);
-  const validateVersion = useRef(0);
   const targetListVersion = useRef(0);
   const targetSwitch = useRef(0);
 
@@ -85,26 +91,67 @@ function App() {
     return branches;
   }, [entries, index]);
   const tree = useMemo(() => flattenTree(children, expanded), [children, expanded]);
-  const results = useMemo(() => arrangeRows(index, query.trim() ? ranking : entries.map(entry => entry[0].id), filters, sort, visibility, unavailable),
-    [index, query, ranking, entries, filters, sort, visibility, unavailable]);
+  const searching = !!(query.trim() || filters.types.length || filters.windows.length || filters.freshness !== "all" || filters.visibility !== "all");
+  const results = useMemo(() => searching ? arrangeRows(index, query.trim() ? ranking : [...index.keys()], filters, sort, visibility, unavailable) : [],
+    [index, query, searching, ranking, filters, sort, visibility, unavailable]);
   const kinds = useMemo(() => [...new Set(entries.map(([row]) => row.control_type ?? "Unknown"))].sort(), [entries]);
   const windows = (children.get(null) ?? []).map(entry => entry[0]);
   const selectedRow = selected == null ? null : index.get(selected)?.[0] ?? retained;
   const connected = pulse != null && pulse.status.connection !== "Unavailable" && pulse.status.connection !== "Detached";
+  highlightEnabled.current = connected;
   const actionReady = connected && selected != null && !!selectedRow;
   const visibleEvents = diagnostics ? { ...diagnostics, log: diagnostics.log.filter(event => event.id > hiddenLogThrough) } : null;
+  const resultRows = useMemo(() => results.map(entry => ({ entry, depth: 0, expanded: false, hasChildren: false })), [results]);
 
-  function report(error: unknown) { setNotice(String(error)); }
+  const report = useCallback((error: unknown) => setNotice(String(error)), []);
+  const reportLiveState = useCallback((id: number, available?: boolean, visible?: boolean) => {
+    if (available !== undefined) setUnavailable(previous => {
+      if (previous.has(id) === !available) return previous;
+      const next = new Set(previous);
+      if (available) next.delete(id); else next.add(id);
+      return next;
+    });
+    if (visible !== undefined) setVisibility(previous => previous.get(id) === visible ? previous : new Map(previous).set(id, visible));
+  }, []);
+  const { details: liveDetails, refresh: refreshDetails } = useLiveDetails(pulse?.session, selected,
+    page === "inspector" && connected && prefs.showDetails, reportLiveState, report);
+  const minTreeWidth = useMemo(() => treeMinWidth(tree), [tree]);
+  const sendHighlights = useCallback(() => {
+    if (highlightFrame.current) return;
+    highlightFrame.current = requestAnimationFrame(() => {
+      highlightFrame.current = 0;
+      const owner = session.current;
+      if (owner === null || !highlightEnabled.current) return;
+      void api.highlights(owner, ++highlightRevision.current, [...checkedRef.current.keys()], hoverId.current ?? previewId.current)
+        .catch(error => { if (owner === session.current) report(error); });
+    });
+  }, [report]);
+
+  const hover = useCallback((id: number | null) => {
+    if (hoverId.current === id) return;
+    hoverId.current = id;
+    sendHighlights();
+  }, [sendHighlights]);
+
+  useEffect(() => { if (connected) sendHighlights(); }, [connected, pulse?.session, sendHighlights]);
+  useEffect(() => { hover(null); }, [page, hover]);
+  useEffect(() => {
+    const blur = () => hover(null);
+    window.addEventListener("blur", blur);
+    return () => { window.removeEventListener("blur", blur); cancelAnimationFrame(highlightFrame.current); };
+  }, [hover]);
 
   function clearSessionState(next: Pulse | null) {
     session.current = next?.session ?? null;
-    selectedId.current = null; validateVersion.current++;
+    selectedId.current = null;
+    treeHorizontal.current = 0; treeScroll.current = { tree: 0, search: 0 };
+    checkedRef.current = new Map(); hoverId.current = null;
+    previewId.current = null; window.clearTimeout(previewTimer.current);
     setPulse(next); setEntries([]); setRanking([]); setSelected(null); setRetained(null); setExpanded(new Set());
-    setInspection(null); setInspectionError(""); setReading(false); setProperty(""); setReveal(null);
-    setVisibility(new Map()); setUnavailable(new Set()); setWatches(new Map()); setUpdates(new Map());
-    setHeld(null); setDiagnostics(null); setDiagnosticsError(""); setHiddenLogThrough(0); setContext(null);
-    setVisibleHighlight(null);
-    highlightVersion.current++;
+    setProperty(""); setReveal(null);
+    setVisibility(new Map()); setUnavailable(new Set());
+    setChecked(new Map()); setHighlightStatus({});
+    setDiagnostics(null); setDiagnosticsError(""); setHiddenLogThrough(0); setContext(null);
     setFilters(previous => ({ ...previous, windows: [] }));
   }
 
@@ -128,7 +175,7 @@ function App() {
       pendingSave.current = window.setTimeout(flushPreferences, 180);
     };
     if (patch.treeView && patch.treeView !== preferences.current.treeView && session.current !== null) {
-      setDialog({ title: "Change tree view?", body: "The index will be rebuilt for the attached target. Active highlights and watches will end.",
+      setDialog({ title: "Change tree view?", body: "Rebuilding the index clears the selected element and checked highlights.",
         confirm: "Rebuild index", run: apply });
     } else apply();
   }
@@ -138,7 +185,11 @@ function App() {
     setTargetsLoading(true); setTargetsError("");
     try {
       const items = await api.targets();
-      if (version === targetListVersion.current) { setTargets(items); setChoice(null); }
+      if (version === targetListVersion.current) {
+        const previous = targets.find(item => item.key === choice);
+        setTargets(items);
+        setChoice(previous ? items.find(item => item.pid === previous.pid && item.scope === previous.scope && item.name === previous.name)?.key ?? null : null);
+      }
     } catch (error) {
       if (version === targetListVersion.current) setTargetsError(String(error));
     } finally {
@@ -157,20 +208,10 @@ function App() {
       const value = event.payload;
       if (value && value.session === session.current) {
         setPulse(previous => !previous || previous.revision <= value.revision ? value : previous);
-        if (value.status.connection === "Unavailable") { setHeld(null); setVisibleHighlight(null); setWatches(new Map()); }
       }
     }));
-    keep(listen<WatchEvent>("watch-change", event => {
-      const { session: owner, update } = event.payload;
-      if (owner !== session.current) return;
-      setUpdates(old => new Map(old).set(update.element, [...(old.get(update.element) ?? []).slice(-29), update]));
-      for (const change of update.changes) {
-        if (change.field === "Visible" && change.current !== null) setVisibility(old => new Map(old).set(update.element, change.current === "true"));
-        if (change.field === "Availability") setWatches(old => {
-          const info = old.get(update.element);
-          return info ? new Map(old).set(update.element, { ...info, available: change.current === "available" }) : old;
-        });
-      }
+    keep(listen<[number, Record<string, string>] | null>("highlight-status", event => {
+      if (event.payload?.[0] === session.current) setHighlightStatus(event.payload[1]);
     }));
     const appWindow = getCurrentWindow();
     async function start() {
@@ -253,20 +294,24 @@ function App() {
   function openTargets() { setPage("targets"); setNotice(""); void reloadTargets(); }
   function showWorkspace() { setPage(session.current === null ? "targets" : "inspector"); }
 
-  async function connect(key: string) {
+  async function connect(key: string): Promise<boolean> {
     const selectedTarget = targets.find(item => item.key === key);
-    if (!selectedTarget || targetsLoading) return;
+    if (!selectedTarget || targetsLoading || attachPending.current) return false;
+    if (connected && selectedTarget.scope === "process" && target?.scope === "process" && selectedTarget.pid === target.pid) return true;
     const version = ++targetSwitch.current;
-    setTargetsLoading(true); setTargetsError("");
+    attachPending.current = true; setAttaching(true); setTargetsError("");
     try {
       const result = await api.attach(key);
-      if (targetSwitch.current !== version) return;
+      if (targetSwitch.current !== version) return false;
       clearSessionState(result); setTarget(selectedTarget); setQuery("");
       setMode(preferences.current.matchMode); setFilters(filtersFor(preferences.current.searchField)); setSort(preferences.current.sort);
       if (preferences.current.restoreTargetPicker) changePrefs({ targetQuery, targetScope });
       setNotice(""); setPage("inspector");
-    } catch (error) { if (targetSwitch.current === version) setTargetsError(String(error)); }
-    finally { if (targetSwitch.current === version) setTargetsLoading(false); }
+      return true;
+    } catch (error) {
+      if (targetSwitch.current === version) setTargetsError(String(error));
+      return false;
+    } finally { attachPending.current = false; setAttaching(false); }
   }
 
   function disconnect() {
@@ -275,7 +320,7 @@ function App() {
       try { await api.detach(); clearSessionState(null); setTarget(null); openTargets(); }
       catch (error) { report(error); }
     };
-    if (prefs.confirmDisconnect) setDialog({ title: "Disconnect target?", body: "This ends the inspection session and clears its highlights and watches.", confirm: "Disconnect", run: () => void stop() });
+    if (prefs.confirmDisconnect) setDialog({ title: "Disconnect target?", body: "This ends the inspection session and clears checked highlights.", confirm: "Disconnect", run: () => void stop() });
     else void stop();
   }
 
@@ -289,37 +334,17 @@ function App() {
     } catch (error) { if (session.current === owner) report(error); return null; }
   }
 
-  async function inspectRow(id: number, details = true) {
-    if (session.current === null || !connected) return;
-    const owner = session.current;
-    const version = ++validateVersion.current;
-    setReading(true); setInspectionError("");
-    try {
-      const response = await api.act(owner, { kind: "inspect", id, details });
-      if (version !== validateVersion.current || response.session !== session.current || selectedId.current !== id) return;
-      if (response.result?.kind === "inspection") {
-        setInspection(response.result.data);
-        setUnavailable(old => { const next = new Set(old); next.delete(id); return next; });
-        const offscreen = response.result.data.properties.find(([name]) => name === "IsOffscreen")?.[1];
-        if (offscreen === "true" || offscreen === "false") setVisibility(old => new Map(old).set(id, offscreen === "false"));
-      }
-    } catch (error) {
-      if (version === validateVersion.current && owner === session.current && selectedId.current === id) {
-        setInspectionError(String(error)); setUnavailable(old => new Set(old).add(id));
-      }
-    } finally { if (version === validateVersion.current && owner === session.current) setReading(false); }
-  }
-
   function chooseRow(id: number) {
+    if (!prefs.showDetails) changePrefs({ showDetails: true });
     if (selectedId.current === id) return;
     selectedId.current = id; setSelected(id); setRetained(index.get(id)?.[0] ?? null);
-    setInspection(null); setInspectionError(""); setProperty("");
-    const sessionAtSelection = session.current;
-    void inspectRow(id).then(() => {
-      if (session.current === sessionAtSelection && selectedId.current === id && preferences.current.autoHighlight && held === null) {
-        void operate({ kind: "highlight", id, hold: false });
-      }
-    });
+    setProperty("");
+    if (preferences.current.autoHighlight) {
+      previewId.current = id;
+      sendHighlights();
+      window.clearTimeout(previewTimer.current);
+      previewTimer.current = window.setTimeout(() => { previewId.current = null; sendHighlights(); }, 2000);
+    }
   }
 
   function rowState(entry: Entry): string | undefined {
@@ -339,47 +364,32 @@ function App() {
     if (!wasOpen && pulse?.status.partial && !children.get(id)?.length) void operate({ kind: "refresh", id });
   }
 
-  function revealSelected() {
-    const id = selectedId.current;
+  function revealElement(id: number | null) {
     if (id == null || !index.has(id)) { report("This element is currently unavailable in the indexed tree."); return; }
     const parents = new Set<number>();
     let row = index.get(id)?.[0];
     while (row?.parent != null && !parents.has(row.parent)) { parents.add(row.parent); row = index.get(row.parent)?.[0]; }
-    setExpanded(previous => new Set([...previous, ...parents])); setSide("tree");
-    if (!prefs.showTree) changePrefs({ showTree: true });
+    setExpanded(previous => new Set([...previous, ...parents]));
+    clearSearch();
+    chooseRow(id);
     setReveal(previous => ({ id, request: (previous?.request ?? 0) + 1 }));
   }
 
-  async function highlight(id: number, hold: boolean) {
-    const version = ++highlightVersion.current;
-    const reply = await operate({ kind: "highlight", id, hold });
-    if (version !== highlightVersion.current || reply?.kind !== "highlighted") return;
-    setHeld(hold ? id : null);
-    setVisibleHighlight(hold || reply.data.shown.length ? id : null);
-    if (!hold) window.setTimeout(() => { if (version === highlightVersion.current) setVisibleHighlight(null); }, reply.data.visible_for.secs * 1000);
-    if (reply.data.skipped.length) report(reply.data.skipped.map(([, reason]) => reason).join(" "));
+  function clearSearch() {
+    setQuery(""); setMode("fuzzy"); setFilters(filtersFor("both"));
+  }
+
+  function toggleHighlight(id: number) {
+    const row = index.get(id)?.[0] ?? checkedRef.current.get(id);
+    if (!row) return;
+    const next = new Map(checkedRef.current);
+    if (next.has(id)) next.delete(id); else if (connected) next.set(id, row);
+    checkedRef.current = next; setChecked(next); sendHighlights();
   }
 
   function clearHighlight() {
-    highlightVersion.current++;
-    setHeld(null); setVisibleHighlight(null); void operate({ kind: "clearHighlight" });
-  }
-
-  async function watch(fields = "") {
-    const id = selectedId.current;
-    if (id === null) return;
-    const result = await operate({ kind: "watch", id, fields: fields.split(",").map(value => value.trim()).filter(Boolean) });
-    if (result?.kind !== "watching") return;
-    setWatches(old => new Map(old).set(id, result.data));
-    setUpdates(old => { const next = new Map(old); next.delete(id); return next; });
-  }
-
-  async function unwatchSelected() {
-    const id = selectedId.current;
-    if (id === null) return;
-    const result = await operate({ kind: "unwatch", id });
-    if (result?.kind !== "unwatched") return;
-    setWatches(old => { const next = new Map(old); next.delete(id); return next; });
+    checkedRef.current = new Map(); setChecked(checkedRef.current);
+    previewId.current = null; window.clearTimeout(previewTimer.current); sendHighlights();
   }
 
   function copy(text?: string | null) {
@@ -396,24 +406,18 @@ function App() {
     copyProperty: { label: "Copy Property Value", disabled: !property, run: () => copy(property) },
     selectAll: { label: "Select All", key: "Ctrl+A", run: () => { const field = document.activeElement; if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.select(); } },
     focus: { label: "Focus Search", key: "Ctrl+F", disabled: !target, run: () => { setPage("inspector"); requestAnimationFrame(() => searchInput.current?.focus()); } },
-    tree: { label: "Show Tree Panel", checked: prefs.showTree, run: () => { setSide(side === "tree" ? "none" : "tree"); if (window.innerWidth >= 1080) changePrefs({ showTree: !prefs.showTree }); else if (!prefs.showTree) changePrefs({ showTree: true }); } },
-    details: { label: "Show Details Panel", checked: prefs.showDetails, run: () => { setSide(side === "details" ? "none" : "details"); if (window.innerWidth >= 1080) changePrefs({ showDetails: !prefs.showDetails }); else if (!prefs.showDetails) changePrefs({ showDetails: true }); } },
-    resetLayout: { label: "Reset Panel Layout", run: () => { changePrefs({ treeWidth: 260, detailsWidth: 380, showTree: true, showDetails: true }); setSide("details"); } },
+    details: { label: prefs.showDetails ? "Hide Details" : "Show Details", checked: prefs.showDetails, run: () => changePrefs({ showDetails: !prefs.showDetails }) },
+    resetLayout: { label: "Reset Panel Layout", run: () => changePrefs({ detailsWidth: defaults.detailsWidth, showDetails: true }) },
     diagnostics: { label: "Diagnostics", run: () => setPage("diagnostics") },
-    reloadTargets: { label: "Refresh Target List", run: () => { setPage("targets"); void reloadTargets(); } },
+    reloadTargets: { label: "Refresh Target List", run: () => void reloadTargets() },
     refresh: { label: "Refresh Current Scope", key: "F5", disabled: !connected, run: () => void operate({ kind: "refresh" }) },
     branch: { label: "Refresh Selected Branch", disabled: !actionReady, run: () => { if (selectedId.current != null) void operate({ kind: "refresh", id: selectedId.current }); } },
     pause: { label: prefs.background ? "Pause Background Discovery" : "Resume Background Discovery", checked: !prefs.background, run: () => changePrefs({ background: !prefs.background }) },
-    highlight: { label: "Highlight Selected Item", key: "Ctrl+H", disabled: !actionReady,
-      checked: selected !== null && selected === visibleHighlight,
-      run: () => { if (selectedId.current != null) selectedId.current === visibleHighlight ? clearHighlight() : void highlight(selectedId.current, false); } },
-    hold: { label: held === selected && held !== null ? "Clear held highlight" : "Hold Highlight", checked: held !== null && held === selected, disabled: !actionReady,
-      run: () => { if (selectedId.current != null) held === selectedId.current ? clearHighlight() : void highlight(selectedId.current, true); } },
-    clearHighlight: { label: "Clear Highlight", disabled: !connected, run: clearHighlight },
-    inspect: { label: "Refresh Selected Item", disabled: !actionReady, run: () => { if (selectedId.current != null) void inspectRow(selectedId.current); } },
-    reveal: { label: "Reveal in Tree", disabled: selected == null, run: revealSelected },
-    watch: { label: "Watch Selected Item", disabled: !actionReady, run: () => void watch() },
-    unwatch: { label: "Stop Watch", disabled: selected == null || !watches.has(selected), run: () => void unwatchSelected() },
+    highlight: { label: "Highlight Selected Element", key: "Ctrl+H", disabled: !actionReady,
+      checked: selected !== null && checked.has(selected), run: () => { if (selectedId.current != null) toggleHighlight(selectedId.current); } },
+    clearHighlight: { label: "Clear All Highlights", disabled: !checked.size, run: clearHighlight },
+    inspect: { label: "Refresh Selected Item", disabled: !actionReady, run: refreshDetails },
+    reveal: { label: "Reveal in Tree", disabled: selected == null, run: () => revealElement(selectedId.current) },
     shortcuts: { label: "Keyboard Shortcuts", run: () => setDialog({ title: "Keyboard shortcuts", body: "Ctrl+O Choose target · Ctrl+F Search · Ctrl+H Highlight · F5 Refresh · Ctrl+, Settings. Use the arrow keys to navigate results and expand tree branches." }) },
     about: { label: "About", run: () => setDialog({ title: "UIA Inspector", body: "Version 0.1.0. Search and inspect the Windows UI Automation tree of a running application." }) },
   };
@@ -445,15 +449,14 @@ function App() {
   function showContext(x: number, y: number) {
     setContext({ x: Math.min(x, window.innerWidth - 205), y: Math.min(y, window.innerHeight - 230) });
   }
-  function split(side: "tree" | "details", event: ReactPointerEvent<HTMLDivElement>) {
+  function split(event: ReactPointerEvent<HTMLDivElement>) {
     const node = event.currentTarget;
-    const key = side === "tree" ? "treeWidth" : "detailsWidth";
     const origin = event.clientX;
-    const start = prefs[key];
+    const start = node.nextElementSibling?.getBoundingClientRect().width ?? prefs.detailsWidth;
     node.setPointerCapture(event.pointerId);
     function move(next: PointerEvent) {
-      const width = Math.min(540, Math.max(180, start + (next.clientX - origin) * (side === "tree" ? 1 : -1)));
-      changePrefs({ [key]: width });
+      const width = Math.min(620, Math.max(290, start - (next.clientX - origin)));
+      changePrefs({ detailsWidth: width });
     }
     node.addEventListener("pointermove", move);
     node.addEventListener("lostpointercapture", () => node.removeEventListener("pointermove", move), { once: true });
@@ -462,14 +465,17 @@ function App() {
   const state = pulse?.status;
   const selectedState = selected !== null && (!index.has(selected) || unavailable.has(selected) || state?.connection === "Unavailable")
     ? "Unavailable" : selected !== null && index.get(selected)?.[1] === "Stale" ? "Possibly stale" : undefined;
-  const statusText = state?.paused ? "Paused" : state?.connection === "Unavailable" ? "Target unavailable" : state?.connection ?? "No target";
+  const statusText = state?.connection === "Unavailable" ? "Target unavailable" : state?.paused ? "Paused" : connected ? "Connected" : "No target";
+  const pendingLabel = connected && (state?.partial || state?.pending) ? `${state.partial ? "Indexing" : "Refreshing"} · ${state.pending} pending` : undefined;
+  const highlightItems = Array.from(checked, ([id, row]) => ({ key: String(id), name: label(index.get(id)?.[0] ?? row),
+    description: !connected || !index.has(id) ? "Unavailable" : highlightStatus[id] }));
   return <div className="app" data-theme={prefs.theme} data-motion={prefs.reduceMotion ? "reduced" : "system"}
     style={{ "--text-scale": prefs.textScale / 100 } as CSSProperties}>
     <Menubar actions={actions}/>
-    {notice && <div className="notice" role="status"><span>{notice}</span><button aria-label="Dismiss" onClick={() => setNotice("")}>×</button></div>}
+    {notice && <div className="notice" role="status"><span>{notice}</span><button aria-label="Dismiss" className="icon-button" onClick={() => setNotice("")}><Icon name="close"/></button></div>}
     {page === "targets" && <TargetPicker targets={targets} query={targetQuery} onQuery={setTargetQuery}
       choice={choice} onChoice={setChoice} selectedScope={targetScope} onScope={setTargetScope}
-      loading={targetsLoading} error={targetsError} refresh={() => void reloadTargets()} connect={key => void connect(key)}
+      loading={targetsLoading || attaching} error={targetsError} refresh={() => void reloadTargets()} connect={key => void connect(key)}
       cancel={target ? showWorkspace : undefined}/>}
     {page === "settings" && <SettingsPage value={prefs} change={changePrefs} close={showWorkspace} saveError={saveError} retry={flushPreferences}
       reset={() => setDialog({ title: "Restore default settings?", body: "This restores the default appearance, layout, and inspection settings.", confirm: "Restore defaults", run: () => changePrefs(defaults) })}/>}
@@ -479,79 +485,72 @@ function App() {
       copy={() => setDialog({ title: "Copy diagnostics?", body: "This includes the target name, process ID, and provider messages.", confirm: "Copy", run: () => copy(JSON.stringify({ target, status: state, diagnostics: visibleEvents }, null, 2)) })}/>}
     {page === "inspector" && <main className="inspector">
       <header className="search-bar">
-        <button className="target-switch" onClick={actions.choose.run} title={target?.name}><span className="app-glyph" aria-hidden>▣</span>
-          <span><strong className="truncate">{target?.name ?? "Choose target"}</strong><small>{target?.scope === "process" ? "All windows" : "Selected window"}</small></span><span aria-hidden>⌄</span>
-        </button>
-        <label className="search-field"><span aria-hidden>⌕</span><input ref={searchInput} aria-label="Search Name or AutomationId"
-          placeholder="Search exposed elements…" value={query} onChange={event => setQuery(event.target.value)}/>
-          {query ? <button type="button" aria-label="Clear search" className="icon-button" onClick={() => { setQuery(""); searchInput.current?.focus(); }}>×</button> : <kbd>Ctrl+F</kbd>}
-        </label>
-        <select aria-label="Match mode" value={mode} onChange={event => setMode(event.target.value as Preferences["matchMode"])}>
-          <option value="fuzzy">Fuzzy</option><option value="exact">Exact</option>
-        </select>
-        <FiltersPopover filters={filters} change={setFilters} kinds={kinds} windows={windows} reset={() => setFilters(filtersFor("both"))}/>
-        <ActionButton action={actions.refresh} className="icon-button">↻</ActionButton>
+        <TargetSwitcher targets={targets} target={target} loading={targetsLoading || attaching} error={targetsError}
+          refresh={() => void reloadTargets()} attach={connect} chooseWindow={actions.choose.run}/>
+        <div className="search-field"><Icon name="search"/><input ref={searchInput} aria-label="Search Name or AutomationId"
+          placeholder="Search Name or AutomationId" value={query} onChange={event => { setReveal(null); setQuery(event.target.value); }}
+          onKeyDown={event => { if (event.key === "Escape") clearSearch(); }}/>
+          {query ? <button type="button" aria-label="Clear search" title="Clear search" className="icon-button" onClick={() => { clearSearch(); searchInput.current?.focus(); }}><Icon name="close"/></button> : <kbd>Ctrl+F</kbd>}
+        </div>
+        <FiltersPopover filters={filters} change={next => { setReveal(null); setFilters(next); }} kinds={kinds} windows={windows}
+          mode={mode} setMode={setMode} reset={() => { setFilters(filtersFor("both")); setMode("fuzzy"); }}/>
+        <ActionButton action={actions.refresh} className="icon-button"><Icon name="refresh"/></ActionButton>
+        <span className="toolbar-divider"/>
+        <HighlightsMenu items={highlightItems} onRemove={item => toggleHighlight(Number(item))} clear={actions.clearHighlight}/>
+        <ActionButton action={actions.details} className="icon-button"><Icon name="panel"/></ActionButton>
       </header>
-      <div className="info-strip"><span>{state?.indexed ?? 0} indexed</span>
-        {state?.partial && <span className="warning">Partial index · more results may appear</span>}
-        {state?.error && <span className="error truncate" title={state.error}>{state.error}</span>}
-        {state?.paused && <span className="warning">Background discovery paused</span>}
-        <div className="narrow-controls"><ActionButton action={actions.tree}>Tree</ActionButton><ActionButton action={actions.details}>Details</ActionButton></div>
-      </div>
-      <div className="workspace" data-side={side} style={{ "--tree-width": `${prefs.treeWidth}px`, "--details-width": `${prefs.detailsWidth}px` } as CSSProperties}>
-        {prefs.showTree && <section className="panel tree-panel" aria-labelledby="tree-title">
-          <header className="panel-header"><h2 id="tree-title">Tree</h2><div className="tools"><ActionButton action={actions.branch} className="icon-button">↻</ActionButton><ElementPanelMenu actions={actions}/></div></header>
-          {tree.length ? <VirtualRows tree rows={tree} estimate={30} name="Tree" selected={selected} reveal={reveal}
-            identify={row => row.entry[0].id} choose={chooseRow} onTreeKey={(key, row) => {
-              if (key === "ArrowRight" && !row.expanded && row.hasChildren) toggleBranch(row.entry[0].id);
-              else if (key === "ArrowLeft" && row.expanded) toggleBranch(row.entry[0].id);
-              else if (key === "ArrowLeft" && row.entry[0].parent != null) chooseRow(row.entry[0].parent);
-              else if (key === "ArrowRight" && row.expanded) {
-                const first = children.get(row.entry[0].id)?.[0];
-                if (first) chooseRow(first[0].id);
-              }
+      <div className="workspace" style={{ "--details-width": `${Math.max(290, prefs.detailsWidth)}px` } as CSSProperties}>
+        <section className="tree-panel" aria-labelledby="tree-title">
+          <header className="panel-header"><h2 id="tree-title">{searching ? "Search results" : "UI Automation tree"} <span className="quiet">
+            {searching ? `${results.length.toLocaleString()} matches` : `${(state?.indexed ?? 0).toLocaleString()} indexed`}</span>
+            {state?.partial && connected && <FreshnessMark label="The index is still loading"/>}</h2>
+            <div className="tools">
+              {searching && <><select aria-label="Sort results" value={sort} onChange={event => setSort(event.target.value as Preferences["sort"])}>
+                {sortOptions.map(([value, title]) => <option key={value} value={value}>{title}</option>)}
+              </select><button className="text-button" onClick={clearSearch}>Back to tree</button></>}
+              <ActionButton action={actions.branch} className="icon-button"><Icon name="refresh"/></ActionButton><ElementPanelMenu actions={actions}/>
+            </div>
+          </header>
+          <VirtualRows key={`${sessionId}:${searching}`} tree rows={searching ? resultRows : tree} estimate={30} name="Elements" selected={selected}
+            identify={row => row.entry[0].id} choose={chooseRow} reveal={searching ? null : reveal} scroll={treeScroll} scrollKey={searching ? "search" : "tree"}
+            header={<div className="tree-columns" aria-hidden><span>Element</span><span>Control type</span><span><Icon name="target"/></span></div>}
+            contentWidth={searching ? undefined : minTreeWidth} horizontal={searching ? undefined : treeHorizontal} indent={row => treeIndent(row.depth)}
+            highlight={toggleHighlight} hover={hover} onTreeKey={searching ? undefined : (key, row) => {
+              const node = row.entry[0];
+              if (key === "ArrowRight" && !row.expanded && row.hasChildren) toggleBranch(node.id);
+              else if (key === "ArrowLeft" && row.expanded) toggleBranch(node.id);
+              else if (key === "ArrowLeft" && node.parent != null) return node.parent;
+              else if (key === "ArrowRight" && row.expanded) return children.get(node.id)?.[0][0].id;
             }}
-            render={row => <TreeItem row={row} selected={selected === row.entry[0].id} select={() => chooseRow(row.entry[0].id)}
-              toggle={() => toggleBranch(row.entry[0].id)} onContext={showContext} state={rowState(row.entry)}/>}/>
-            : <div className="empty">{state?.partial ? "Discovering target windows…" : "No indexed windows."}</div>}
-        </section>}
-        {prefs.showTree && <div className="splitter tree-split" role="separator" aria-label="Tree width" aria-orientation="vertical" tabIndex={0}
-          onPointerDown={event => split("tree", event)} onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-            event.preventDefault(); changePrefs({ treeWidth: Math.min(520, Math.max(180, prefs.treeWidth + (event.key === "ArrowLeft" ? -12 : 12))) });
-          } }}/>}
-        <section className="panel results-panel" aria-labelledby="results-title">
-          <header className="panel-header"><h2 id="results-title">Results <span className="quiet">{results.length} {state?.partial ? "indexed" : ""}</span></h2>
-            <select aria-label="Sort results" value={sort} onChange={event => setSort(event.target.value as Preferences["sort"])}>
-              {sortOptions.map(([value, title]) => <option key={value} value={value}>{title}</option>)}
-            </select></header>
-          {results.length ? <VirtualRows rows={results} estimate={prefs.fullIds ? 70 : 56} name="Results" selected={selected}
-            identify={entry => entry[0].id} choose={chooseRow} activate={() => actions.highlight.run()} render={entry => {
-              const row = entry[0];
-              return <ResultItem row={row} selected={selected === row.id} select={() => chooseRow(row.id)} open={showContext}
-                highlight={() => { chooseRow(row.id); actions.highlight.run(); }} context={rowContext(row)} state={rowState(entry)} fullIds={prefs.fullIds}/>;
-            }}/> : <div className="empty results-empty"><strong>{query || filters.types.length || filters.windows.length ? "No indexed matches" : "Waiting for indexed elements"}</strong>
-              <span>{state?.partial ? "More results may appear as discovery continues." : "Try another search or clear the filters."}</span></div>}
+            render={(row, focused, setFocused) => {
+              const node = row.entry[0];
+              return <TreeItem row={row} focused={focused} selected={selected === node.id} checked={checked.has(node.id)} disabled={!connected && !checked.has(node.id)}
+                select={() => { setFocused(node.id); chooseRow(node.id); }} context={searching ? rowContext(node) : ""} fullIds={prefs.fullIds} searching={searching}
+                toggle={() => { setFocused(node.id); toggleBranch(node.id); }} onContext={showContext} state={rowState(row.entry)}
+                highlight={() => { setFocused(node.id); toggleHighlight(node.id); }} hover={hover} reveal={() => revealElement(node.id)}/>;
+            }}/>
+          {!(searching ? resultRows : tree).length && <p className="empty tree-empty">{searching ? "No indexed elements match this search."
+            : state?.partial ? "Discovering target windows…" : "No indexed windows."}</p>}
         </section>
-        {prefs.showDetails && <div className="splitter details-split" role="separator" aria-label="Details width" aria-orientation="vertical" tabIndex={0}
-          onPointerDown={event => split("details", event)} onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-            event.preventDefault(); changePrefs({ detailsWidth: Math.min(540, Math.max(240, prefs.detailsWidth + (event.key === "ArrowLeft" ? 12 : -12))) });
-          } }}/>}
-        {prefs.showDetails && <DetailPanel row={selectedRow} context={selectedRow ? rowContext(selectedRow) : ""} state={selectedState}
-          details={inspection} error={inspectionError} loading={reading} actions={actions} selectedProperty={property} setProperty={setProperty}
-          watch={selected !== null ? watches.get(selected) : undefined} updates={selected !== null ? updates.get(selected) ?? [] : []}
-          startWatch={fields => void watch(fields)} refreshPatterns={actions.inspect.run}/>}
+        {prefs.showDetails && <><div className="splitter details-split" role="separator" aria-label="Details width" aria-orientation="vertical" tabIndex={0}
+          onPointerDown={split} onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault(); changePrefs({ detailsWidth: Math.min(620, Math.max(290, prefs.detailsWidth + (event.key === "ArrowLeft" ? 12 : -12))) });
+          } }}/>
+        <DetailPanel key={selected ?? "empty"} row={selectedRow} context={selectedRow ? rowContext(selectedRow) : ""} state={selectedState}
+          error={liveDetails?.error ?? ""} loading={liveDetails?.loading ?? false} actions={actions} setProperty={setProperty} copy={copy}
+          values={liveDetails?.values} updates={liveDetails?.updates ?? []}/></>}
       </div>
     </main>}
-    <footer className="status-bar"><button className="state-button" onClick={actions.diagnostics.run}><span aria-live="polite"><Badge state={statusText}/></span></button>
+    <footer className="status-bar"><button className="state-button" onClick={actions.diagnostics.run} title={pendingLabel ?? "Open Diagnostics"}>
+      <span aria-live="polite"><Badge state={statusText}/></span>{pendingLabel && <FreshnessMark label={pendingLabel}/>}</button>
       {target && <span className="truncate" title={target.name}>{target.name} · PID {target.pid}</span>}
       {state?.event_warning && <span className="warning">Event subscription issue</span>}
-      <span className="footer-spacer"/>{watches.size > 0 && <span aria-label="Active watches">{watches.size} {watches.size === 1 ? "watch" : "watches"}</span>}
-      {state && <span>{state.pending} pending</span>}
+      <span className="footer-spacer"/>
       {pulse?.last_update && <span title="Last successful index update">Updated {timestamp(pulse.last_update)}</span>}
     </footer>
     {context && <div className="context-scrim" onPointerDown={() => setContext(null)}><div className="context-menu menu-content"
       style={{ left: context.x, top: context.y }} onPointerDown={event => event.stopPropagation()} role="menu" aria-label="Element actions">
-      {["highlight", "hold", "reveal", "inspect", "branch", "watch", "copyName", "copyAid"].map((name, index) =>
+      {["highlight", "reveal", "inspect", "branch", "copyName", "copyAid"].map((name, index) =>
         <button className="menu-item" role="menuitem" autoFocus={index === 0} key={name} disabled={actions[name].disabled}
           onClick={() => { setContext(null); actions[name].run(); }}>{actions[name].label}</button>)}
     </div></div>}
