@@ -67,8 +67,6 @@ function App() {
   const [checked, setChecked] = useState(new Map<number, ElementRow>());
   const checkedRef = useRef(new Map<number, ElementRow>());
   const hoverId = useRef<number | null>(null);
-  const previewId = useRef<number | null>(null);
-  const previewTimer = useRef(0);
   const highlightRevision = useRef(0);
   const highlightFrame = useRef(0);
   const highlightEnabled = useRef(false);
@@ -122,7 +120,10 @@ function App() {
       highlightFrame.current = 0;
       const owner = session.current;
       if (owner === null || !highlightEnabled.current) return;
-      void api.highlights(owner, ++highlightRevision.current, [...checkedRef.current.keys()], hoverId.current ?? previewId.current)
+      const highlights = [...checkedRef.current.keys()];
+      const active = selectedId.current;
+      if (preferences.current.highlightSelection && active !== null && !checkedRef.current.has(active)) highlights.push(active);
+      void api.highlights(owner, ++highlightRevision.current, highlights, hoverId.current)
         .catch(error => { if (owner === session.current) report(error); });
     });
   }, [report]);
@@ -133,7 +134,7 @@ function App() {
     sendHighlights();
   }, [sendHighlights]);
 
-  useEffect(() => { if (connected) sendHighlights(); }, [connected, pulse?.session, sendHighlights]);
+  useEffect(() => { if (connected) sendHighlights(); }, [connected, pulse?.session, selected, prefs.highlightSelection, sendHighlights]);
   useEffect(() => { hover(null); }, [page, hover]);
   useEffect(() => {
     const blur = () => hover(null);
@@ -146,7 +147,6 @@ function App() {
     selectedId.current = null;
     treeHorizontal.current = 0; treeScroll.current = { tree: 0, search: 0 };
     checkedRef.current = new Map(); hoverId.current = null;
-    previewId.current = null; window.clearTimeout(previewTimer.current);
     setPulse(next); setEntries([]); setRanking([]); setSelected(null); setRetained(null); setExpanded(new Set());
     setProperty(""); setReveal(null);
     setVisibility(new Map()); setUnavailable(new Set());
@@ -339,12 +339,6 @@ function App() {
     if (selectedId.current === id) return;
     selectedId.current = id; setSelected(id); setRetained(index.get(id)?.[0] ?? null);
     setProperty("");
-    if (preferences.current.autoHighlight) {
-      previewId.current = id;
-      sendHighlights();
-      window.clearTimeout(previewTimer.current);
-      previewTimer.current = window.setTimeout(() => { previewId.current = null; sendHighlights(); }, 2000);
-    }
   }
 
   function rowState(entry: Entry): string | undefined {
@@ -389,7 +383,7 @@ function App() {
 
   function clearHighlight() {
     checkedRef.current = new Map(); setChecked(checkedRef.current);
-    previewId.current = null; window.clearTimeout(previewTimer.current); sendHighlights();
+    sendHighlights();
   }
 
   function copy(text?: string | null) {
@@ -413,9 +407,10 @@ function App() {
     refresh: { label: "Refresh Current Scope", key: "F5", disabled: !connected, run: () => void operate({ kind: "refresh" }) },
     branch: { label: "Refresh Selected Branch", disabled: !actionReady, run: () => { if (selectedId.current != null) void operate({ kind: "refresh", id: selectedId.current }); } },
     pause: { label: prefs.background ? "Pause Background Discovery" : "Resume Background Discovery", checked: !prefs.background, run: () => changePrefs({ background: !prefs.background }) },
-    highlight: { label: "Highlight Selected Element", key: "Ctrl+H", disabled: !actionReady,
+    followSelection: { label: "Follow selection", checked: prefs.highlightSelection, run: () => changePrefs({ highlightSelection: !preferences.current.highlightSelection }) },
+    highlight: { label: "Toggle Checked Highlight", key: "Ctrl+H", disabled: !actionReady,
       checked: selected !== null && checked.has(selected), run: () => { if (selectedId.current != null) toggleHighlight(selectedId.current); } },
-    clearHighlight: { label: "Clear All Highlights", disabled: !checked.size, run: clearHighlight },
+    clearHighlight: { label: "Clear Checked Highlights", disabled: !checked.size, run: clearHighlight },
     inspect: { label: "Refresh Selected Item", disabled: !actionReady, run: refreshDetails },
     reveal: { label: "Reveal in Tree", disabled: selected == null, run: () => revealElement(selectedId.current) },
     shortcuts: { label: "Keyboard Shortcuts", run: () => setDialog({ title: "Keyboard shortcuts", body: "Ctrl+O Choose target · Ctrl+F Search · Ctrl+H Highlight · F5 Refresh · Ctrl+, Settings. Use the arrow keys to navigate results and expand tree branches." }) },
@@ -496,6 +491,8 @@ function App() {
           mode={mode} setMode={setMode} reset={() => { setFilters(filtersFor("both")); setMode("fuzzy"); }}/>
         <ActionButton action={actions.refresh} className="icon-button"><Icon name="refresh"/></ActionButton>
         <span className="toolbar-divider"/>
+        <ActionButton action={actions.followSelection} className="follow-selection"><Icon name="eye"/><span>Follow selection</span>
+          <span className="follow-selection-state" aria-hidden>{prefs.highlightSelection ? "On" : "Off"}</span></ActionButton>
         <HighlightsMenu items={highlightItems} onRemove={item => toggleHighlight(Number(item))} clear={actions.clearHighlight}/>
         <ActionButton action={actions.details} className="icon-button"><Icon name="panel"/></ActionButton>
       </header>

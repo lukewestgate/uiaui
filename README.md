@@ -21,7 +21,7 @@ The desktop installer provisions WebView2 when needed. The local builds are unsi
 
 Desktop preferences are stored per user. Choose a process or window to open its collapsed UIA tree. Double-click a branch to expand or collapse it. Use the top-left switcher to change applications. Search shows matches in the tree pane, and **Reveal in tree** opens the hierarchy around a match.
 
-Hover an element to preview its outline on the target. Check any number of tree rows to keep their outlines visible. Selecting an element opens Details and automatically watches its readable properties, including values inside supported patterns. Changes update the displayed values and pulse the target outline twice. Settings and Diagnostics are available from the application menu.
+Hover an element to preview its outline on the target. **Follow selection** keeps the current element outlined until you select another one. Check any number of tree rows to keep their outlines visible as you browse. Selecting an element opens Details and automatically watches its readable properties, including values inside supported patterns. Changes update the displayed values and pulse the target outline twice. Settings and Diagnostics are available from the application menu.
 
 ## Run the CLI on Windows
 

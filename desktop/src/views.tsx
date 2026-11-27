@@ -13,7 +13,7 @@ const menus: [string, string[]][] = [
   ["Edit", ["copy", "copyName", "copyAid", "copyProperty", "selectAll"]],
   ["View", ["focus", "details", "resetLayout", "diagnostics"]],
   ["Target", ["reloadTargets", "refresh", "branch", "pause"]],
-  ["Inspect", ["highlight", "clearHighlight", "inspect", "reveal"]],
+  ["Inspect", ["followSelection", "highlight", "clearHighlight", "inspect", "reveal"]],
   ["Help", ["shortcuts", "about"]],
 ];
 
@@ -458,7 +458,7 @@ export function SettingsPage({ value, change, close, reset, saveError, retry }: 
         <label className="setting-row"><span>Border color</span><input type="color" value={value.highlightColor}
           onChange={event => change({ highlightColor: event.target.value })}/></label>
         {number("highlightThickness", "Border thickness (px)", 12)}{toggle("highlightLabels", "Show element ID label")}
-        {toggle("autoHighlight", "Preview an outline when opening an element")}
+        {toggle("highlightSelection", "Follow selection")}
         <div className="highlight-preview" aria-label="Highlight preview">
           <span className="hover-preview" style={{ borderWidth: value.highlightThickness }}>Hovered</span>
           <span className="selected-preview" style={{ borderColor: value.highlightColor, borderWidth: value.highlightThickness }}>

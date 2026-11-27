@@ -35,7 +35,7 @@ export type Diagnostic = {
 export type WindowGeometry = { x: number; y: number; width: number; height: number };
 export type Preferences = {
   treeView: "raw" | "control"; background: boolean; events: boolean; reconcileMin: number; reconcileMax: number;
-  highlightColor: string; highlightThickness: number; highlightLabels: boolean; autoHighlight: boolean;
+  highlightColor: string; highlightThickness: number; highlightLabels: boolean; highlightSelection: boolean;
   restoreWindow: boolean; restorePanels: boolean; confirmDisconnect: boolean; restoreTargetPicker: boolean;
   targetQuery: string; targetScope: Scope; matchMode: "fuzzy" | "exact"; searchField: SearchField; sort: Sort;
   fullIds: boolean; theme: "dark" | "light" | "system"; textScale: number; reduceMotion: boolean;
@@ -43,7 +43,7 @@ export type Preferences = {
 };
 export const defaults: Preferences = {
   treeView: "raw", background: true, events: true, reconcileMin: 10, reconcileMax: 120,
-  highlightColor: "#ffea40", highlightThickness: 3, highlightLabels: false, autoHighlight: false,
+  highlightColor: "#ffea40", highlightThickness: 3, highlightLabels: false, highlightSelection: true,
   restoreWindow: true, restorePanels: true, confirmDisconnect: true, restoreTargetPicker: false,
   targetQuery: "", targetScope: "process", matchMode: "fuzzy", searchField: "both", sort: "relevance",
   fullIds: false, theme: "dark", textScale: 100, reduceMotion: false,
