@@ -143,13 +143,14 @@ impl Overlay {
         };
     }
 
-    pub fn watch_mark(&self, session: u64, id: ElementId, mark: Option<Mark>) {
+    pub fn watch_mark(&self, session: u64, id: ElementId, bounds: Option<RECT>, changed: bool) {
         let mut watches = self.watches.lock().unwrap();
         if watches.session != session {
             return;
         }
-        if let Some(mark) = mark {
-            watches.marks.insert(id, mark);
+        if let Some(bounds) = bounds {
+            let change = watch_pulse(watches.marks.get(&id), bounds, changed, Instant::now());
+            watches.marks.insert(id, Mark { id, bounds, change });
         } else {
             watches.marks.remove(&id);
         }
@@ -253,6 +254,23 @@ impl Overlay {
                 self.clear_if_current(generation);
                 Err("The highlight renderer did not respond.".into())
             })
+    }
+}
+
+fn watch_pulse(
+    previous: Option<&Mark>,
+    bounds: RECT,
+    changed: bool,
+    now: Instant,
+) -> Option<Instant> {
+    let previous = previous.filter(|mark| mark.bounds == bounds)?;
+    let active = previous
+        .change
+        .filter(|at| now.saturating_duration_since(*at) < CHANGE_DURATION);
+    if !changed {
+        active
+    } else {
+        active.is_none().then_some(now)
     }
 }
 
@@ -452,6 +470,7 @@ fn merge_watch_marks(
     for painted in paint.iter_mut() {
         if let Some(watch) = watches.get(&painted.id) {
             matched.insert(painted.id);
+            painted.bounds = watch.bounds;
             painted.rgb = pulse_color(painted.rgb, !painted.dashed, watch.change, style, now);
         }
     }
@@ -1102,12 +1121,61 @@ mod tests {
 
         let overlay = Overlay::new().unwrap();
         overlay.watch_session(7);
-        overlay.watch_mark(7, 1, Some(watch));
+        overlay.watch_mark(7, 1, Some(bounds), false);
         overlay.clear();
         assert_eq!(overlay.watches.lock().unwrap().marks.len(), 1);
         overlay.watch_session(8);
-        overlay.watch_mark(7, 1, Some(watch));
+        overlay.watch_mark(7, 1, Some(bounds), false);
         assert!(overlay.watches.lock().unwrap().marks.is_empty());
+    }
+
+    #[test]
+    fn a_watch_update_interrupts_the_pulse_and_replaces_the_bounds() {
+        let now = Instant::now();
+        let bounds = RECT {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 60,
+        };
+        let resized = RECT {
+            right: 160,
+            ..bounds
+        };
+        let mut watch = Mark {
+            id: 1,
+            bounds,
+            change: None,
+        };
+        assert_eq!(watch_pulse(Some(&watch), bounds, true, now), Some(now));
+        watch.change = Some(now);
+        let during = now + Duration::from_millis(190);
+        assert_eq!(watch_pulse(Some(&watch), bounds, false, during), Some(now));
+        assert_eq!(watch_pulse(Some(&watch), bounds, true, during), None);
+        assert_eq!(watch_pulse(Some(&watch), resized, false, during), None);
+        assert_eq!(watch_pulse(Some(&watch), resized, true, during), None);
+        let after = now + CHANGE_DURATION;
+        assert_eq!(watch_pulse(Some(&watch), bounds, true, after), Some(after));
+
+        let style = OverlayStyle::default();
+        let manual = Mark {
+            change: None,
+            ..watch
+        };
+        let mut paint = compose(&[manual], false, 0, &Selection::default(), style, during);
+        let watch = Mark {
+            bounds: resized,
+            change: None,
+            ..watch
+        };
+        merge_watch_marks(
+            &mut paint,
+            &BTreeMap::from([(watch.id, watch)]),
+            style,
+            during,
+        );
+        assert_eq!(paint[0].bounds, resized);
+        assert_eq!(paint[0].rgb, style.rgb);
     }
 
     #[test]

@@ -91,8 +91,7 @@ impl Drop for WatchStream {
 pub(crate) struct WatchPin {
     pub options: WatchOptions,
     pub next: Instant,
-    pub highlight: bool,
-    pub change: Option<Instant>,
+    pub outline_next: Option<Instant>,
     updates: mpsc::Sender<WatchUpdate>,
     active: Arc<AtomicBool>,
     baseline: Baseline,
@@ -106,8 +105,7 @@ impl WatchPin {
             Self {
                 options,
                 next: Instant::now(),
-                highlight,
-                change: None,
+                outline_next: highlight.then(Instant::now),
                 updates,
                 active: Arc::clone(&active),
                 baseline: Baseline::default(),

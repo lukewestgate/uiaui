@@ -539,6 +539,7 @@ struct TrackedSample {
 }
 
 const HOLD_INTERVAL: Duration = Duration::from_millis(100);
+const WATCH_OUTLINE_INTERVAL: Duration = Duration::from_millis(33);
 type Bounds = windows::Win32::Foundation::RECT;
 
 struct HeldHighlight {
@@ -608,7 +609,14 @@ fn command_is_closed(
     active: &mut Option<Attached>,
     overlay: &Overlay,
 ) -> bool {
-    match receiver.recv_timeout(Duration::from_millis(60)) {
+    let timeout = Duration::from_millis(60);
+    let timeout = active
+        .as_ref()
+        .and_then(Attached::next_watch_outline)
+        .map_or(timeout, |(_, next)| {
+            timeout.min(next.saturating_duration_since(Instant::now()))
+        });
+    match receiver.recv_timeout(timeout) {
         Ok(command) => !handle(command, automation, active, overlay),
         Err(mpsc::RecvTimeoutError::Disconnected) => true,
         Err(mpsc::RecvTimeoutError::Timeout) => false,
@@ -859,8 +867,12 @@ impl Attached {
 
     fn remove_node(&mut self, id: ElementId) {
         self.samples.remove(&id);
-        if self.watches.get(&id).is_some_and(|pin| pin.highlight) {
-            self.overlay.watch_mark(self.session.id(), id, None);
+        if self
+            .watches
+            .get(&id)
+            .is_some_and(|pin| pin.outline_next.is_some())
+        {
+            self.overlay.watch_mark(self.session.id(), id, None, false);
         }
         if self
             .highlighted
@@ -938,12 +950,13 @@ impl Attached {
         });
         let picked_tracking = self.track_highlight(automation, now);
         let picked_interactive = self.track_interactive(automation, now);
+        let picked_watch_outline = self.track_watch_outline(automation, now);
         let picked_watch = self.track_watch(automation, now);
         self.events(automation, now);
         let Some((branch, priority)) = self.jobs.pop_allowed(now, oldest, !self.config.background)
         else {
             self.update_status();
-            return picked_tracking || picked_interactive || picked_watch;
+            return picked_tracking || picked_interactive || picked_watch_outline || picked_watch;
         };
         let overlapping: Vec<_> = self
             .scans
@@ -1311,7 +1324,11 @@ impl Attached {
                     return Err("Unknown element ID.".into());
                 }
                 pin.observe(id, self.watch_sample(automation, id, &pin.options).ok());
-                self.update_watch_mark(id, &mut pin, false);
+                self.overlay.watch_mark(self.session.id(), id, None, false);
+                if pin.outline_next.is_some() {
+                    self.update_watch_mark(id, false);
+                    pin.outline_next = Some(Instant::now() + WATCH_OUTLINE_INTERVAL);
+                }
                 let info = pin.info(id);
                 self.watches.insert(id, pin);
                 Ok(LiveReply::Watching(info))
@@ -1539,7 +1556,7 @@ impl Attached {
         Ok(rect)
     }
 
-    fn desktop_outline(&self, automation: &Automation, id: ElementId) -> Res<Bounds> {
+    fn tracking_outline(&self, automation: &Automation, id: ElementId) -> Res<Bounds> {
         if let Some((time, Ok(sample))) = self.samples.get(&id)
             && time.elapsed() < Duration::from_millis(35)
         {
@@ -1681,12 +1698,12 @@ impl Attached {
         let sample = self.watch_sample(automation, id, &pin.options).ok();
         let (active, changed) = pin.observe(id, sample);
         if active {
-            if pin.highlight {
-                self.update_watch_mark(id, &mut pin, changed);
+            if pin.outline_next.is_some() {
+                self.update_watch_mark(id, changed);
             }
             self.watches.insert(id, pin);
-        } else if pin.highlight {
-            self.overlay.watch_mark(self.session.id(), id, None);
+        } else if pin.outline_next.is_some() {
+            self.overlay.watch_mark(self.session.id(), id, None, false);
         }
         if changed
             && self.interactive.is_some()
@@ -1703,31 +1720,39 @@ impl Attached {
         true
     }
 
-    fn update_watch_mark(&self, id: ElementId, pin: &mut WatchPin, changed: bool) {
-        let bounds = pin
-            .highlight
-            .then(|| self.samples.get(&id))
-            .flatten()
+    fn update_watch_mark(&self, id: ElementId, changed: bool) {
+        let bounds = self
+            .samples
+            .get(&id)
             .and_then(|(_, sample)| outline_bounds(&sample.as_ref().ok()?.geometry).ok());
-        pin.change = match bounds {
-            None => None,
-            Some(_) if changed => Some(Instant::now()),
-            Some(_) => pin.change,
+        self.overlay
+            .watch_mark(self.session.id(), id, bounds, changed);
+    }
+
+    fn next_watch_outline(&self) -> Option<(ElementId, Instant)> {
+        self.watches
+            .iter()
+            .filter_map(|(&id, pin)| pin.outline_next.map(|next| (id, next)))
+            .min_by_key(|&(_, next)| next)
+    }
+
+    fn track_watch_outline(&mut self, automation: &Automation, now: Instant) -> bool {
+        let Some((id, next)) = self.next_watch_outline().filter(|&(_, next)| next <= now) else {
+            return false;
         };
-        self.overlay.watch_mark(
-            self.session.id(),
-            id,
-            bounds.map(|bounds| Mark {
-                id,
-                bounds,
-                change: pin.change,
-            }),
-        );
+        let bounds = self.tracking_outline(automation, id).ok();
+        self.overlay
+            .watch_mark(self.session.id(), id, bounds, false);
+        self.watches.get_mut(&id).unwrap().outline_next =
+            Some((next + WATCH_OUTLINE_INTERVAL).max(Instant::now()));
+        true
     }
 
     fn prune_watch_marks(&self) {
         self.overlay.retain_watch_marks(self.session.id(), |id| {
-            self.watches.get(&id).is_some_and(|pin| pin.highlight)
+            self.watches
+                .get(&id)
+                .is_some_and(|pin| pin.outline_next.is_some())
         });
     }
 
@@ -1789,7 +1814,7 @@ impl Attached {
         tracking: &mut InteractiveHighlights,
         id: ElementId,
     ) {
-        let result = self.desktop_outline(automation, id);
+        let result = self.tracking_outline(automation, id);
         match &result {
             Ok(bounds) => {
                 tracking.bounds.insert(id, *bounds);

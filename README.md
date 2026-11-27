@@ -138,6 +138,8 @@ unwatch all
 
 With `--fields`, the default interval is 500 ms. Use `--interval` in milliseconds, with a minimum of 100. Field names are case-insensitive and accept `bounds`, `selected`, `visible`, or UIA property names such as `IsEnabled`. Running `watch` again on an element replaces its settings and starts a new baseline.
 
+The outline follows the element between property samples. A new value or a change to the outline's bounds interrupts an active pulse.
+
 Redirecting a watch replaces the log when the watch starts and appends changes until the watch ends. Keep the CLI input stream open for ongoing updates when driving it with redirected stdin.
 
 ## Coverage and freshness
