@@ -325,6 +325,7 @@ impl Backend {
             old.close(Connection::Detached, None);
         }
         self.overlay.clear();
+        self.overlay.watch_session(session.id());
         self.picker_preview(None);
         self.session = Some(session.clone());
         Ok(session)
@@ -332,6 +333,7 @@ impl Backend {
 
     pub fn detach(&mut self) -> Res<()> {
         self.overlay.clear();
+        self.overlay.watch_session(0);
         self.picker_preview(None);
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
@@ -403,8 +405,25 @@ impl Backend {
     }
 
     pub fn watch(&self, id: ElementId, options: WatchOptions) -> Res<(Request, WatchStream)> {
+        self.start_watch(id, options, false)
+    }
+
+    pub fn watch_highlighted(
+        &self,
+        id: ElementId,
+        options: WatchOptions,
+    ) -> Res<(Request, WatchStream)> {
+        self.start_watch(id, options, true)
+    }
+
+    fn start_watch(
+        &self,
+        id: ElementId,
+        options: WatchOptions,
+        highlight: bool,
+    ) -> Res<(Request, WatchStream)> {
         let options = WatchOptions::new(options.fields, Some(options.interval))?;
-        let (pin, stream) = WatchPin::new(options);
+        let (pin, stream) = WatchPin::new(options, highlight);
         self.request(Operation::Watch(id, pin))
             .map(|request| (request, stream))
     }
@@ -435,6 +454,7 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.overlay.clear();
+        self.overlay.watch_session(0);
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
         }
@@ -839,6 +859,9 @@ impl Attached {
 
     fn remove_node(&mut self, id: ElementId) {
         self.samples.remove(&id);
+        if self.watches.get(&id).is_some_and(|pin| pin.highlight) {
+            self.overlay.watch_mark(self.session.id(), id, None);
+        }
         if self
             .highlighted
             .as_ref()
@@ -1288,6 +1311,7 @@ impl Attached {
                     return Err("Unknown element ID.".into());
                 }
                 pin.observe(id, self.watch_sample(automation, id, &pin.options).ok());
+                self.update_watch_mark(id, &mut pin, false);
                 let info = pin.info(id);
                 self.watches.insert(id, pin);
                 Ok(LiveReply::Watching(info))
@@ -1303,6 +1327,7 @@ impl Attached {
                     self.watches.clear();
                     count
                 };
+                self.prune_watch_marks();
                 Ok(LiveReply::Unwatched(count))
             }
             Operation::Refresh(branch) => {
@@ -1639,7 +1664,11 @@ impl Attached {
     }
 
     fn track_watch(&mut self, automation: &Automation, now: Instant) -> bool {
+        let previous_count = self.watches.len();
         self.watches.retain(|_, pin| pin.is_active());
+        if self.watches.len() != previous_count {
+            self.prune_watch_marks();
+        }
         let Some((&id, _)) = self
             .watches
             .iter()
@@ -1652,7 +1681,12 @@ impl Attached {
         let sample = self.watch_sample(automation, id, &pin.options).ok();
         let (active, changed) = pin.observe(id, sample);
         if active {
+            if pin.highlight {
+                self.update_watch_mark(id, &mut pin, changed);
+            }
             self.watches.insert(id, pin);
+        } else if pin.highlight {
+            self.overlay.watch_mark(self.session.id(), id, None);
         }
         if changed
             && self.interactive.is_some()
@@ -1667,6 +1701,34 @@ impl Attached {
             self.interactive = Some(tracking);
         }
         true
+    }
+
+    fn update_watch_mark(&self, id: ElementId, pin: &mut WatchPin, changed: bool) {
+        let bounds = pin
+            .highlight
+            .then(|| self.samples.get(&id))
+            .flatten()
+            .and_then(|(_, sample)| outline_bounds(&sample.as_ref().ok()?.geometry).ok());
+        pin.change = match bounds {
+            None => None,
+            Some(_) if changed => Some(Instant::now()),
+            Some(_) => pin.change,
+        };
+        self.overlay.watch_mark(
+            self.session.id(),
+            id,
+            bounds.map(|bounds| Mark {
+                id,
+                bounds,
+                change: pin.change,
+            }),
+        );
+    }
+
+    fn prune_watch_marks(&self) {
+        self.overlay.retain_watch_marks(self.session.id(), |id| {
+            self.watches.get(&id).is_some_and(|pin| pin.highlight)
+        });
     }
 
     fn update_selection(&mut self, automation: &Automation, selection: Selection) {
@@ -2028,6 +2090,8 @@ fn outline_bounds(geometry: &platform::Geometry) -> Res<Bounds> {
 impl Drop for Attached {
     fn drop(&mut self) {
         self.clear_highlight();
+        self.overlay
+            .retain_watch_marks(self.session.id(), |_| false);
         if let Some(held) = &self.held {
             self.overlay.clear_if_current(held.generation);
         }

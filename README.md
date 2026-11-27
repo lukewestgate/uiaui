@@ -20,7 +20,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Inspect live properties and patterns | Both | Select a row to open **Details** | `inspect <selector> --details` | Read available UIA properties and supported patterns. |
 | Highlight elements | Both | Hover rows, check rows, or enable **Follow selection** | `highlight <selector> [--hold]`, `unhighlight` | Outline elements where the target provides drawable bounds. Held outlines track the chosen elements. |
 | Style outlines and pin highlights incrementally | Planned gap (lower priority) | Highlighting settings and row checkboxes | A highlight command replaces the previous set | Desktop settings control border color, thickness, and labels. Rows can be added to or removed from the checked set independently. |
-| Watch property changes | Both | Select an element to watch its properties in **Details** | `watch`, `unwatch` | Track property changes on the original element identity. Desktop follows selection and CLI watches are explicit. |
+| Watch property changes | Both | Select an element to watch its properties in **Details** | `watch`, `unwatch` | Track property changes on the original element identity and pulse its outline when values change. |
 | Status and diagnostics | Both | Status bar and View → **Diagnostics** | `status`, `diagnostics` | Report coverage, freshness, timings, event activity, and recent errors. |
 | Layout and automatic selection | Client-specific | Pane layout, **Reveal in tree**, and selection after an element pick | — | Desktop workspace behavior. |
 | Paged output, tree dumps, and redirection | Client-specific | — | `more`, `dump [selector]`, `> file` | CLI output and scripting behavior. |
@@ -125,7 +125,7 @@ Indexed rows show a compact `aid=` label for AutomationId. The plain-text tree u
 
 ### Watch property changes
 
-`watch 17` pins an element and compares its readable UIA properties about once a second. It prints only changed fields with their old and new values. Watch by element ID or by a selector that matches one element. A watch keeps the original element identity even if the target creates a similar control.
+`watch 17` outlines an element and compares its readable UIA properties about once a second. When a value changes, the outline pulses twice and the CLI prints the old and new values. Each active watch has its own outline when drawable. Use `unwatch 17` to remove that watch and its outline, or `unwatch all` to stop all watches. `unhighlight` clears regular highlights while watches continue. Watch by element ID or by a selector that matches one element. A watch keeps the original element identity even if the target creates a similar control.
 
 ```text
 watch 17

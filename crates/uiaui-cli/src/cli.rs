@@ -32,7 +32,7 @@ dump, d [selector]                Print the indexed tree or an element's subtree
 inspect, i <selector> [--details] Read live properties and supported patterns
 highlight, h <selector> [--hold]  Highlight matches for two seconds or track them
 unhighlight                      Clear the highlight
-watch [selector] [--fields names] [--interval ms]  Pin an element or list watches
+watch [selector] [--fields names] [--interval ms]  Highlight and watch an element, or list watches
 unwatch <id|all>                  Stop one or all watches
 refresh, r [selector]             Queue a refresh of the scope or a branch
 pause                            Pause background discovery
@@ -680,7 +680,7 @@ impl Shell {
                 };
                 return self
                     .backend
-                    .watch(ids[0], options)
+                    .watch_highlighted(ids[0], options)
                     .map(|(request, stream)| Outcome::Watch(request, stream));
             }
             Command::Unwatch(id) => return self.backend.unwatch(id).map(Outcome::Live),

@@ -47,6 +47,13 @@ pub(crate) struct Overlay {
     style: Arc<Mutex<OverlayStyle>>,
     selection: Arc<Mutex<Selection>>,
     picker: Arc<Mutex<Option<RECT>>>,
+    watches: Arc<Mutex<WatchMarks>>,
+}
+
+#[derive(Default)]
+struct WatchMarks {
+    session: u64,
+    marks: BTreeMap<ElementId, Mark>,
 }
 
 struct Draw {
@@ -96,6 +103,8 @@ impl Overlay {
         let live_selection = selection.clone();
         let picker = Arc::new(Mutex::new(None));
         let live_picker = picker.clone();
+        let watches = Arc::new(Mutex::new(WatchMarks::default()));
+        let live_watches = watches.clone();
         thread::Builder::new()
             .name("uia-highlight".into())
             .spawn(move || {
@@ -105,6 +114,7 @@ impl Overlay {
                     &live_style,
                     &live_selection,
                     &live_picker,
+                    &live_watches,
                 )
             })
             .map_err(|error| format!("Starting highlight thread: {error}"))?;
@@ -114,6 +124,7 @@ impl Overlay {
             style,
             selection,
             picker,
+            watches,
         })
     }
 
@@ -123,6 +134,32 @@ impl Overlay {
 
     pub fn picker_preview(&self, bounds: Option<RECT>) {
         *self.picker.lock().unwrap() = bounds.filter(|rect| valid(*rect));
+    }
+
+    pub fn watch_session(&self, session: u64) {
+        *self.watches.lock().unwrap() = WatchMarks {
+            session,
+            marks: BTreeMap::new(),
+        };
+    }
+
+    pub fn watch_mark(&self, session: u64, id: ElementId, mark: Option<Mark>) {
+        let mut watches = self.watches.lock().unwrap();
+        if watches.session != session {
+            return;
+        }
+        if let Some(mark) = mark {
+            watches.marks.insert(id, mark);
+        } else {
+            watches.marks.remove(&id);
+        }
+    }
+
+    pub fn retain_watch_marks(&self, session: u64, mut keep: impl FnMut(ElementId) -> bool) {
+        let mut watches = self.watches.lock().unwrap();
+        if watches.session == session {
+            watches.marks.retain(|id, _| keep(*id));
+        }
     }
 
     pub fn clear(&self) -> u64 {
@@ -225,6 +262,7 @@ fn run(
     style: &Mutex<OverlayStyle>,
     selection: &Mutex<Selection>,
     picker: &Mutex<Option<RECT>>,
+    watches: &Mutex<WatchMarks>,
 ) {
     let renderer = Renderer::new();
     let mut windows = BTreeMap::<isize, Window>::new();
@@ -268,8 +306,10 @@ fn run(
             frame.generation != generation.load(Ordering::Relaxed)
                 || frame.expires.is_some_and(|until| Instant::now() >= until)
         }) {
-            windows.clear();
             active = None;
+            if watches.lock().unwrap().marks.is_empty() {
+                windows.clear();
+            }
         }
         let mut message = MSG::default();
         unsafe {
@@ -292,16 +332,26 @@ fn run(
                     .and_then(|renderer| {
                         let monitors = monitors()?;
                         let current_style = effective_style(style, system_reduced);
-                        let paint = compose(
+                        let now = Instant::now();
+                        let mut paint = compose(
                             &draw.marks,
                             draw.interactive,
                             draw.generation,
                             &selection.lock().unwrap(),
                             current_style,
-                            Instant::now(),
+                            now,
                         );
-                        let shown =
+                        merge_watch_marks(
+                            &mut paint,
+                            &watches.lock().unwrap().marks,
+                            current_style,
+                            now,
+                        );
+                        let mut shown =
                             renderer.draw(&paint, &monitors, &mut windows, current_style)?;
+                        if draw.reply.is_some() {
+                            shown.retain(|id| draw.marks.iter().any(|mark| mark.id == *id));
+                        }
                         active = Some(Frame {
                             generation: draw.generation,
                             expires: draw.lifetime.map(|duration| Instant::now() + duration),
@@ -323,6 +373,23 @@ fn run(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
+                if active.is_none()
+                    && !watches.lock().unwrap().marks.is_empty()
+                    && let Ok(monitors) = monitors()
+                {
+                    active = Some(Frame {
+                        generation: generation.load(Ordering::Relaxed),
+                        expires: None,
+                        marks: Vec::new(),
+                        interactive: false,
+                        paint: Vec::new(),
+                        monitors,
+                        style: effective_style(style, system_reduced),
+                    });
+                }
+                if active.is_none() {
+                    windows.clear();
+                }
                 if let (Ok(renderer), Some(frame)) = (&renderer, active.as_mut()) {
                     let layout = if now >= next_layout_check {
                         next_layout_check = now + Duration::from_millis(250);
@@ -332,11 +399,17 @@ fn run(
                         None
                     };
                     let current_style = effective_style(style, system_reduced);
-                    let paint = compose(
+                    let mut paint = compose(
                         &frame.marks,
                         frame.interactive,
                         frame.generation,
                         &selection.lock().unwrap(),
+                        current_style,
+                        now,
+                    );
+                    merge_watch_marks(
+                        &mut paint,
+                        &watches.lock().unwrap().marks,
                         current_style,
                         now,
                     );
@@ -364,6 +437,37 @@ fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+fn merge_watch_marks(
+    paint: &mut Vec<PaintMark>,
+    watches: &BTreeMap<ElementId, Mark>,
+    style: OverlayStyle,
+    now: Instant,
+) {
+    if watches.is_empty() {
+        return;
+    }
+    let mut matched = HashSet::new();
+    for painted in paint.iter_mut() {
+        if let Some(watch) = watches.get(&painted.id) {
+            matched.insert(painted.id);
+            painted.rgb = pulse_color(painted.rgb, !painted.dashed, watch.change, style, now);
+        }
+    }
+    paint.extend(
+        watches
+            .values()
+            .filter(|mark| !matched.contains(&mark.id))
+            .map(|mark| PaintMark {
+                id: mark.id,
+                bounds: mark.bounds,
+                rgb: pulse_color(style.rgb, true, mark.change, style, now),
+                dashed: false,
+                inner_hover: false,
+                interactive: false,
+            }),
+    );
 }
 
 fn effective_style(style: &Mutex<OverlayStyle>, system_reduced: bool) -> OverlayStyle {
@@ -419,18 +523,7 @@ fn compose(
                 return None;
             }
             let base = if selected { style.rgb } else { [143, 206, 255] };
-            let rgb = age.map_or(base, |age| {
-                let peak: [u8; 3] = if selected {
-                    [255, 162, 46]
-                } else {
-                    [124, 158, 255]
-                };
-                let weight = if style.reduce_motion { 1.0 } else { beat(age) };
-                std::array::from_fn(|i| {
-                    (f32::from(base[i]) + (f32::from(peak[i]) - f32::from(base[i])) * weight)
-                        .round() as u8
-                })
-            });
+            let rgb = pulse_color(base, selected, mark.change, style, now);
             Some(PaintMark {
                 id: mark.id,
                 bounds: mark.bounds,
@@ -441,6 +534,30 @@ fn compose(
             })
         })
         .collect()
+}
+
+fn pulse_color(
+    base: [u8; 3],
+    selected: bool,
+    changed: Option<Instant>,
+    style: OverlayStyle,
+    now: Instant,
+) -> [u8; 3] {
+    let Some(age) = changed
+        .map(|at| now.saturating_duration_since(at))
+        .filter(|age| *age < CHANGE_DURATION)
+    else {
+        return base;
+    };
+    let peak: [u8; 3] = if selected {
+        [255, 162, 46]
+    } else {
+        [124, 158, 255]
+    };
+    let weight = if style.reduce_motion { 1.0 } else { beat(age) };
+    std::array::from_fn(|i| {
+        (f32::from(base[i]) + (f32::from(peak[i]) - f32::from(base[i])) * weight).round() as u8
+    })
 }
 
 fn beat(age: Duration) -> f32 {
@@ -938,6 +1055,60 @@ fn edges(rect: RECT, thickness: i32) -> [RECT; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_outline_pulses_and_survives_manual_highlight_changes() {
+        let now = Instant::now();
+        let style = OverlayStyle::default();
+        let bounds = RECT {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 60,
+        };
+        let watch = Mark {
+            id: 1,
+            bounds,
+            change: Some(now),
+        };
+        let watches = BTreeMap::from([(watch.id, watch)]);
+        for (ms, rgb) in [
+            (0, style.rgb),
+            (190, [255, 162, 46]),
+            (365, style.rgb),
+            (530, [255, 162, 46]),
+            (850, style.rgb),
+        ] {
+            let mut paint = Vec::new();
+            merge_watch_marks(&mut paint, &watches, style, now + Duration::from_millis(ms));
+            assert_eq!(paint.len(), 1);
+            assert_eq!(paint[0].rgb, rgb);
+        }
+        let later = now + Duration::from_millis(190);
+        let mut paint = compose(
+            &[Mark {
+                change: None,
+                ..watch
+            }],
+            false,
+            0,
+            &Selection::default(),
+            style,
+            later,
+        );
+        merge_watch_marks(&mut paint, &watches, style, later);
+        assert_eq!(paint.len(), 1);
+        assert_eq!(paint[0].rgb, [255, 162, 46]);
+
+        let overlay = Overlay::new().unwrap();
+        overlay.watch_session(7);
+        overlay.watch_mark(7, 1, Some(watch));
+        overlay.clear();
+        assert_eq!(overlay.watches.lock().unwrap().marks.len(), 1);
+        overlay.watch_session(8);
+        overlay.watch_mark(7, 1, Some(watch));
+        assert!(overlay.watches.lock().unwrap().marks.is_empty());
+    }
 
     #[test]
     fn desktop_hover_is_independent_of_selection_and_color_pulses() {
