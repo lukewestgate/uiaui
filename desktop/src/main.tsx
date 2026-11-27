@@ -5,7 +5,7 @@ import { availableMonitors, getCurrentWindow, PhysicalPosition, PhysicalSize } f
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, arrangeRows, defaults, filtersFor, flattenTree, label, timestamp,
   type Diagnostic, type ElementRow, type Entry, type Filters, type LiveAction,
-  type PickerEvent, type PickerMode, type Preferences, type Pulse, type Scope, type Target } from "./model";
+  type PickerEvent, type PickerMode, type Preferences, type Pulse, type Scope, type SearchOptions, type Target } from "./model";
 import { ActionButton, Badge, DetailPanel, DiagnosticsPage, ElementPanelMenu, FiltersPopover, FreshnessMark, Menubar,
   SettingsPage, TargetPicker, TargetSwitcher, HighlightsMenu, TreeItem, VirtualRows, sortOptions, type Actions } from "./views";
 import { Icon } from "./icons";
@@ -14,6 +14,7 @@ import { treeIndent, treeMinWidth } from "./tree-layout";
 import "./styles.css";
 
 type Page = "targets" | "inspector" | "settings" | "diagnostics";
+type IndexedSearch = { text: string; options: SearchOptions };
 type Prompt = { title: string; body: string; confirm?: string; run?: () => void };
 
 function Dialog({ value, close }: { value: Prompt; close: () => void }) {
@@ -64,7 +65,7 @@ function App() {
   const [filters, setFilters] = useState<Filters>(filtersFor(defaults.searchField));
   const [mode, setMode] = useState(defaults.matchMode);
   const [sort, setSort] = useState(defaults.sort);
-  const [ranking, setRanking] = useState<number[]>([]);
+  const [ranking, setRanking] = useState<{ search: IndexedSearch; ids: number[] } | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [property, setProperty] = useState("");
   const [visibility, setVisibility] = useState(new Map<number, boolean>());
@@ -94,9 +95,22 @@ function App() {
     return branches;
   }, [entries, index]);
   const tree = useMemo(() => flattenTree(children, expanded), [children, expanded]);
-  const searching = !!(query.trim() || filters.types.length || filters.windows.length || filters.freshness !== "all" || filters.visibility !== "all");
-  const results = useMemo(() => searching ? arrangeRows(index, query.trim() ? ranking : [...index.keys()], filters, sort, visibility, unavailable) : [],
-    [index, query, searching, ranking, filters, sort, visibility, unavailable]);
+  const { field, types, windows: windowFilters, freshness, visibility: visibilityFilter } = filters;
+  const searchUnavailable = freshness === "all" ? null : unavailable;
+  const indexedSearch = useMemo<IndexedSearch | null>(() => {
+    const text = query.trim();
+    if (!text && !types.length && !windowFilters.length && freshness === "all") return null;
+    return { text, options: { field, types, windows: windowFilters,
+      freshness: freshness === "all" ? null : freshness, exact: mode === "exact",
+      unavailable: searchUnavailable ? [...searchUnavailable] : [] } };
+  }, [query, field, types, windowFilters, freshness, mode, searchUnavailable]);
+  const searching = indexedSearch !== null || visibilityFilter !== "all";
+  const results = useMemo(() => {
+    if (!searching) return [];
+    let ids: Iterable<number> = index.keys();
+    if (indexedSearch) ids = ranking?.search === indexedSearch ? ranking.ids : [];
+    return arrangeRows(index, ids, visibilityFilter, sort, visibility);
+  }, [index, indexedSearch, searching, ranking, visibilityFilter, sort, visibility]);
   const kinds = useMemo(() => [...new Set(entries.map(([row]) => row.control_type ?? "Unknown"))].sort(), [entries]);
   const windows = (children.get(null) ?? []).map(entry => entry[0]);
   const selectedRow = selected == null ? null : index.get(selected)?.[0] ?? retained;
@@ -152,7 +166,7 @@ function App() {
     selectedId.current = null;
     treeHorizontal.current = 0; treeScroll.current = { tree: 0, search: 0 };
     checkedRef.current = new Map(); hoverId.current = null;
-    setPulse(next); setEntries([]); setRanking([]); setSelected(null); setRetained(null); setExpanded(new Set());
+    setPulse(next); setEntries([]); setRanking(null); setSelected(null); setRetained(null); setExpanded(new Set());
     setProperty(""); setReveal(null);
     setPickedElement(null);
     setVisibility(new Map()); setUnavailable(new Set());
@@ -308,15 +322,15 @@ function App() {
   }, [sessionId, revision]);
 
   useEffect(() => {
-    if (sessionId === undefined || !query.trim()) return;
+    if (sessionId === undefined || !indexedSearch) return;
     let active = true;
     const timeout = window.setTimeout(() => {
-      void api.search(sessionId, query, filters.field, mode === "exact").then(response => {
-        if (active && session.current === response.session) setRanking(response.ids);
+      void api.search(sessionId, indexedSearch.text, indexedSearch.options).then(response => {
+        if (active && session.current === response.session) setRanking({ search: indexedSearch, ids: response.ids });
       }).catch(error => { if (active && session.current === sessionId) report(error); });
     }, 55);
     return () => { active = false; window.clearTimeout(timeout); };
-  }, [sessionId, revision, query, filters.field, mode]);
+  }, [sessionId, revision, indexedSearch, report]);
 
   useEffect(() => {
     if (page !== "diagnostics" || sessionId === undefined) return;

@@ -14,7 +14,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Refresh and reconcile | Both | Target menu → **Refresh Current Scope** or **Refresh Selected Branch**. Reconciliation intervals in Settings | `refresh [selector]`, `--reconcile-min`, `--reconcile-max` | Refresh the scope or one branch. Periodic reconciliation covers changes without usable UIA events. |
 | Control background discovery | Both | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | `pause`, `resume`, `events on\|off`, `status` | Pause automatic scans independently of event subscriptions. Explicit refresh remains available while background discovery is paused. |
 | Search text and control type | Both | Search bar and **Filters** | `search`, `--name`, `--aid`, `--exact`, `--type` | Search indexed names and AutomationIds with fuzzy or exact matching. |
-| Filter by window, freshness, and multiple types | Planned gap | **Filters** | Planned window and freshness filters and repeatable `--type` | Move matching into the core. Types combine with OR and filter categories combine with AND. Window filtering stays within the current session. |
+| Filter by window, freshness, and multiple types | Both | **Filters** | `--window ID`, `--freshness current\|stale\|unavailable`, repeatable `--type` | Values within the type or window category combine with OR. Different categories combine with AND. Window IDs belong to the current session. |
 | Filter visibility and sort search results | Planned gap (later) | **Visibility** filter and result sort menu | Core relevance order today | Preserve distinct on-screen, off-screen, and unknown visibility states when adding CLI controls. |
 | Inspect live properties and patterns | Both | Select a row to open **Details** | `inspect <selector> --details` | Read available UIA properties and supported patterns. |
 | Highlight elements | Both | Hover rows, check rows, or enable **Follow selection** | `highlight <selector> [--hold]`, `unhighlight` | Outline elements where the target provides drawable bounds. Held outlines track the chosen elements. |
@@ -79,10 +79,13 @@ With a target attached, run `pick element`, then hover over and click an element
 
 To search by AutomationId, type `search SaveButton` with the ID you want. Search checks both Name and AutomationId and puts exact AutomationId matches first.
 
-Use `--aid`, `--name`, and `--type` to narrow results. All supplied filters must match. Name and AutomationId use fuzzy matching by default. Add `--exact` for full case-insensitive text matches. Control types such as `Button` always match the full type.
+Use `--aid`, `--name`, `--type`, `--window`, and `--freshness` to narrow results. Different filter categories must all match. Repeat `--type` or `--window` to match any value in that category. Name and AutomationId use fuzzy matching by default. Add `--exact` for full case-insensitive text matches. Control types such as `Button` always match the full type, ignoring case.
+
+Run `children` to find the root element IDs for `--window` in the current session. Use `--freshness current` for indexed elements with no known staleness, `--freshness stale` for elements awaiting revalidation, or `--freshness unavailable` for retained results after the target closes. Desktop live checks can also mark individual elements unavailable.
 
 ```text
 search --aid SaveButton --type Button --exact
+search --window 1 --type Button --type Edit --freshness current
 highlight --name Save --type Button --exact
 inspect --aid SaveButton --exact --details
 dump --name "Settings window" --exact > settings.txt

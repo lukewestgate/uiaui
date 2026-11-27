@@ -10,9 +10,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 use uiaui_core::{
-    Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Picker, PickerEvent,
-    PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target, Timing, TreeView,
-    WatchInfo, WatchOptions, WatchStream, WatchUpdate,
+    Backend, Config, Connection, Element, ElementId, Freshness, FreshnessFilter, LiveReply, Picker,
+    PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target,
+    Timing, TreeView, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -41,6 +41,8 @@ events on|off                    Turn event-driven refresh on or off
 status, st                        Show tree view, discovery settings, and coverage
 diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
+Use --window ID with a root from children, or --freshness current|stale|unavailable.
+Repeat --type or --window to match any listed value in that category.
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
 <command> > <file>                Write formatted output to a UTF-8 file
 help, ?                           Show commands
@@ -87,7 +89,7 @@ impl PickKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Selector<'a> {
     Id(ElementId),
     Filter(SearchFilter<'a>),
@@ -123,10 +125,34 @@ fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
             }
             "--aid" => &mut args.filter.aid,
             "--name" => &mut args.filter.name,
-            "--type" => &mut args.filter.control_type,
+            "--type" => {
+                args.filter.types.push(option_value(&mut rest, word)?);
+                continue;
+            }
+            "--window" => {
+                args.filter
+                    .windows
+                    .push(element_id(option_value(&mut rest, word)?)?);
+                continue;
+            }
+            "--freshness" if args.filter.freshness.is_none() => {
+                let value = option_value(&mut rest, word)?;
+                args.filter.freshness = Some(match value.to_ascii_lowercase().as_str() {
+                    "current" => FreshnessFilter::Current,
+                    "stale" => FreshnessFilter::Stale,
+                    "unavailable" => FreshnessFilter::Unavailable,
+                    _ => {
+                        return Err(
+                            "Expected current, stale, or unavailable after --freshness.".into()
+                        );
+                    }
+                });
+                continue;
+            }
             "--fields" if mode == ArgumentMode::Watch => &mut args.fields,
             "--interval" if mode == ArgumentMode::Watch => &mut args.interval,
             "--exact" => return Err("Duplicate option --exact.".into()),
+            "--freshness" => return Err("Duplicate option --freshness.".into()),
             option
                 if (option == "--hold" && mode == ArgumentMode::Highlight)
                     || (option == "--details" && mode == ArgumentMode::Inspect) =>
@@ -142,12 +168,7 @@ fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
         if field.is_some() {
             return Err(format!("Duplicate option {word}."));
         }
-        let (value, _) = next_argument(&mut rest)?
-            .filter(|(value, quoted)| {
-                !value.trim().is_empty() && (*quoted || !value.starts_with("--"))
-            })
-            .ok_or_else(|| format!("Expected a value after {word}."))?;
-        *field = Some(value);
+        *field = Some(option_value(&mut rest, word)?);
     }
     Ok(args)
 }
@@ -179,17 +200,26 @@ fn next_argument<'a>(rest: &mut &'a str) -> Res<Option<(&'a str, bool)>> {
     }
 }
 
+fn option_value<'a>(rest: &mut &'a str, option: &str) -> Res<&'a str> {
+    next_argument(rest)?
+        .filter(|(value, quoted)| !value.trim().is_empty() && (*quoted || !value.starts_with("--")))
+        .map(|(value, _)| value)
+        .ok_or_else(|| format!("Expected a value after {option}."))
+}
+
 impl Arguments<'_> {
     fn has_filters(&self) -> bool {
         self.filter.aid.is_some()
             || self.filter.name.is_some()
-            || self.filter.control_type.is_some()
+            || !self.filter.types.is_empty()
+            || !self.filter.windows.is_empty()
+            || self.filter.freshness.is_some()
     }
 }
 
 fn selector<'a>(args: &Arguments<'a>) -> Res<Option<Selector<'a>>> {
     match args.positional.as_slice() {
-        [] if args.has_filters() => Ok(Some(Selector::Filter(args.filter))),
+        [] if args.has_filters() => Ok(Some(Selector::Filter(args.filter.clone()))),
         [] if !args.filter.exact => Ok(None),
         [id] if !args.has_filters() && !args.filter.exact => {
             element_id(id).map(Selector::Id).map(Some)
@@ -1494,8 +1524,9 @@ mod tests {
         let filter = SearchFilter {
             aid: Some("Save > All"),
             name: None,
-            control_type: Some("Button"),
+            types: vec!["Button"],
             exact: true,
+            ..SearchFilter::default()
         };
         let (command, path) =
             split_redirection(r#"highlight --aid "Save > All" --type Button --exact > report.txt"#)
@@ -1530,6 +1561,33 @@ mod tests {
         assert!(can_select(1, false));
         assert!(!can_select(2, false));
         assert!(can_select(2, true));
+    }
+
+    #[test]
+    fn parses_repeatable_types_and_windows_with_freshness() {
+        assert_eq!(
+            parse("search Save --type Button --type Edit --window 1 --window 4 --freshness STALE"),
+            Ok(Some(Command::Search(
+                Cow::Borrowed("Save"),
+                SearchFilter {
+                    types: vec!["Button", "Edit"],
+                    windows: vec![1, 4],
+                    freshness: Some(FreshnessFilter::Stale),
+                    ..SearchFilter::default()
+                }
+            )))
+        );
+        for invalid in [
+            "search --type",
+            "search --window 0",
+            "search --window --type Button",
+            "search --freshness old",
+            "search --freshness",
+            "search --freshness current --freshness stale",
+            "inspect 4 --window 1",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

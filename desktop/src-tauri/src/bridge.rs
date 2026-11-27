@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
-    Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, Picker, PickerMode,
-    Request, Scope, SearchFilter, Session, Status, Target, TreeView, WatchOptions, WatchStream,
+    Backend, Config, Diagnostics, Element, Freshness, FreshnessFilter, LiveReply, OverlayStyle,
+    Picker, PickerMode, Request, Scope, SearchFilter, Session, Status, Target, TreeView,
+    WatchOptions, WatchStream,
 };
 
 pub mod picker;
@@ -407,38 +408,87 @@ pub struct SearchResponse {
     ids: Vec<u64>,
 }
 
-#[tauri::command]
-pub async fn search(
-    app: AppHandle,
-    session: u64,
-    text: String,
+#[derive(Deserialize)]
+pub struct SearchOptions {
     field: String,
     exact: bool,
-) -> Result<SearchResponse> {
-    let active = app.state::<Desktop>().session(session)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    types: Vec<String>,
+    windows: Vec<u64>,
+    freshness: Option<FreshnessFilter>,
+    unavailable: Vec<u64>,
+}
+
+impl SearchOptions {
+    fn filter<'a>(&'a self, text: &'a str) -> (&'a str, SearchFilter<'a>) {
         let query = text.trim();
         let filter = SearchFilter {
-            exact,
+            exact: self.exact,
+            types: self.types.iter().map(String::as_str).collect(),
+            windows: self.windows.clone(),
+            freshness: self.freshness,
+            unavailable: &self.unavailable,
             ..SearchFilter::default()
         };
-        let results = match (field.as_str(), query.is_empty()) {
-            ("name", false) => active.search_with(
+        match (self.field.as_str(), query.is_empty()) {
+            ("name", false) => (
                 "",
                 SearchFilter {
                     name: Some(query),
                     ..filter
                 },
             ),
-            ("aid", false) => active.search_with(
+            ("aid", false) => (
                 "",
                 SearchFilter {
                     aid: Some(query),
                     ..filter
                 },
             ),
-            _ => active.search_with(query, filter),
-        };
+            _ => (query, filter),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_search_options_map_to_shared_filters() {
+    let options: SearchOptions = serde_json::from_value(serde_json::json!({
+        "field": "name",
+        "exact": true,
+        "types": ["Button", "Edit"],
+        "windows": [1, 2],
+        "freshness": "unavailable",
+        "unavailable": [9]
+    }))
+    .unwrap();
+    let (query, filter) = options.filter(" Save ");
+    assert_eq!(query, "");
+    assert_eq!(
+        filter,
+        SearchFilter {
+            name: Some("Save"),
+            exact: true,
+            types: vec!["Button", "Edit"],
+            windows: vec![1, 2],
+            freshness: Some(FreshnessFilter::Unavailable),
+            unavailable: &[9],
+            ..SearchFilter::default()
+        }
+    );
+    assert_eq!(options.filter(" ").1.name, None);
+}
+
+#[tauri::command]
+pub async fn search(
+    app: AppHandle,
+    session: u64,
+    text: String,
+    options: SearchOptions,
+) -> Result<SearchResponse> {
+    let active = app.state::<Desktop>().session(session)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (query, filter) = options.filter(&text);
+        let results = active.search_with(query, filter);
         SearchResponse {
             session,
             ids: results.rows.into_iter().map(|(row, _)| row.id).collect(),

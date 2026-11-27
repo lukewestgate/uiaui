@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { arrangeRows, filtersFor, flattenTree, type ElementRow, type Entry } from "./model";
+import { arrangeRows, flattenTree, type ElementRow, type Entry } from "./model";
 import { treeGuides, treeIndent, treeMinWidth } from "./tree-layout";
 
 function row(id: number, parent: number | null, name: string, control_type = "Button"): ElementRow {
@@ -8,7 +8,7 @@ function row(id: number, parent: number | null, name: string, control_type = "Bu
 }
 
 describe("indexed inspector views", () => {
-  it("keeps ranking and applies type, freshness, window, and known visibility together", () => {
+  it("keeps ranked search results and distinguishes off-screen from unknown visibility", () => {
     const entries = new Map<number, Entry>([
       [1, [row(1, null, "Editor", "Window"), "Indexed"]],
       [2, [row(2, 1, "Save"), "Indexed"]],
@@ -17,11 +17,10 @@ describe("indexed inspector views", () => {
     ]);
     const visible = new Map([[2, true], [4, false]]);
     const ranking = [4, 2, 3, 1];
-    expect(arrangeRows(entries, ranking, filtersFor("both"), "relevance", visible, new Set()).map(entry => entry[0].id)).toEqual(ranking);
-    expect(arrangeRows(entries, ranking, { ...filtersFor("both"), types: ["Button"], windows: [1], freshness: "current", visibility: "visible" },
-      "relevance", visible, new Set()).map(entry => entry[0].id)).toEqual([2]);
-    expect(arrangeRows(entries, ranking, { ...filtersFor("both"), freshness: "unavailable" }, "name", visible, new Set([3]))
-      .map(entry => entry[0].id)).toEqual([3]);
+    expect(arrangeRows(entries, ranking, "all", "relevance", visible).map(entry => entry[0].id)).toEqual(ranking);
+    expect(arrangeRows(entries, [4, 2, 3], "visible", "relevance", visible).map(entry => entry[0].id)).toEqual([2]);
+    expect(arrangeRows(entries, ranking, "hidden", "relevance", visible).map(entry => entry[0].id)).toEqual([4]);
+    expect(arrangeRows(entries, [3, 2, 4], "unknown", "name", visible).map(entry => entry[0].id)).toEqual([3]);
   });
   it("projects only expanded branches without changing element identities", () => {
     const root: Entry = [row(1, null, "Editor", "Window"), "Indexed"];

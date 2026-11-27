@@ -79,8 +79,8 @@ export const api = {
   detach: () => invoke<void>("detach"),
   configurePicker: (mode: PickerMode, session?: number) => invoke<void>("configure_picker", { mode, session }),
   snapshot: (session: number) => invoke<Snapshot>("snapshot", { session }),
-  search: (session: number, text: string, field: SearchField, exact: boolean) =>
-    invoke<{ session: number; ids: number[] }>("search", { session, text, field, exact }),
+  search: (session: number, text: string, options: SearchOptions) =>
+    invoke<{ session: number; ids: number[] }>("search", { session, text, options }),
   act: (session: number, action: LiveAction) =>
     invoke<{ session: number; request: number; result: LiveReply | null }>("act", { session, action }),
   highlights: (session: number, revision: number, selected: number[], hover: number | null) =>
@@ -110,23 +110,24 @@ export type Filters = {
   visibility: "all" | "visible" | "hidden" | "unknown";
 };
 
+export type SearchOptions = Pick<Filters, "field" | "types" | "windows"> & {
+  freshness: Exclude<Filters["freshness"], "all"> | null;
+  exact: boolean;
+  unavailable: number[];
+};
+
 export const filtersFor = (field: SearchField): Filters =>
   ({ field, types: [], windows: [], freshness: "all", visibility: "all" });
 
-export function arrangeRows(entries: Map<number, Entry>, ranking: number[], filters: Filters, sort: Sort,
-    visibility: Map<number, boolean>, unavailable: Set<number>): Entry[] {
-  const rows = ranking.flatMap(id => {
+export function arrangeRows(entries: Map<number, Entry>, ranking: Iterable<number>, visibilityFilter: Filters["visibility"], sort: Sort,
+    visibility: Map<number, boolean>): Entry[] {
+  const rows: Entry[] = [];
+  for (const id of ranking) {
     const entry = entries.get(id);
-    if (!entry) return [];
-    const [row, freshness] = entry;
-    const freshnessValue = unavailable.has(id) ? "unavailable" : freshness === "Stale" ? "stale" : "current";
+    if (!entry) continue;
     const visibilityValue = !visibility.has(id) ? "unknown" : visibility.get(id) ? "visible" : "hidden";
-    if ((filters.types.length && !filters.types.includes(row.control_type ?? "Unknown"))
-      || (filters.windows.length && !filters.windows.includes(row.window))
-      || (filters.freshness !== "all" && filters.freshness !== freshnessValue)
-      || (filters.visibility !== "all" && filters.visibility !== visibilityValue)) return [];
-    return [entry];
-  });
+    if (visibilityFilter === "all" || visibilityFilter === visibilityValue) rows.push(entry);
+  }
   const value = (row: ElementRow) => sort === "name" ? label(row) : sort === "aid" ? row.automation_id : row.control_type;
   if (sort !== "relevance") rows.sort(([a], [b]) =>
     (value(a) || "").localeCompare(value(b) || "", undefined, { numeric: true, sensitivity: "base" }) || a.id - b.id);

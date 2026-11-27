@@ -6,12 +6,24 @@ use std::time::SystemTime;
 
 pub type ElementId = u64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchFilter<'a> {
     pub aid: Option<&'a str>,
     pub name: Option<&'a str>,
-    pub control_type: Option<&'a str>,
+    pub types: Vec<&'a str>,
+    pub windows: Vec<ElementId>,
+    pub freshness: Option<FreshnessFilter>,
+    pub unavailable: &'a [ElementId],
     pub exact: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum FreshnessFilter {
+    Current,
+    Stale,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +72,13 @@ impl Data {
             cursor = self.rows.get(&id).and_then(|row| row.parent);
         }
         Freshness::Indexed
+    }
+
+    fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
+        self.rows
+            .values()
+            .map(|row| (Arc::clone(row), self.freshness(Some(row.id))))
+            .collect()
     }
 }
 
@@ -121,17 +140,42 @@ impl Index {
         let query = Term::new(query.trim(), filter.exact);
         let aid = filter.aid.map(|value| Term::new(value, filter.exact));
         let name = filter.name.map(|value| Term::new(value, filter.exact));
-        let control_type = filter.control_type.map(str::to_lowercase);
+        let types: HashSet<_> = filter
+            .types
+            .iter()
+            .map(|kind| kind.to_lowercase())
+            .collect();
+        let unavailable: HashSet<_> = filter.unavailable.iter().copied().collect();
+        let (rows, disconnected) = {
+            let data = self.0.read().unwrap();
+            (data.snapshot(), data.disconnected)
+        };
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut utf32 = Vec::new();
         let mut matches = Vec::new();
-        for (row, state) in self.snapshot() {
-            if control_type.as_ref().is_some_and(|expected| {
-                row.control_type
-                    .as_deref()
-                    .is_none_or(|actual| actual.to_lowercase() != *expected)
-            }) {
+        for (row, state) in rows {
+            if (!types.is_empty()
+                && !types.contains(
+                    &row.control_type
+                        .as_deref()
+                        .unwrap_or("Unknown")
+                        .to_lowercase(),
+                ))
+                || (!filter.windows.is_empty() && !filter.windows.contains(&row.window))
+            {
                 continue;
+            }
+            if let Some(expected) = filter.freshness {
+                let actual = if disconnected || unavailable.contains(&row.id) {
+                    FreshnessFilter::Unavailable
+                } else if state == Freshness::Stale {
+                    FreshnessFilter::Stale
+                } else {
+                    FreshnessFilter::Current
+                };
+                if actual != expected {
+                    continue;
+                }
             }
             let mut score =
                 |term: &Term, text, exact| term.score(text, exact, &mut matcher, &mut utf32);
@@ -169,11 +213,7 @@ impl Index {
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(Arc<Element>, Freshness)> {
-        let data = self.0.read().unwrap();
-        data.rows
-            .values()
-            .map(|row| (Arc::clone(row), data.freshness(Some(row.id))))
-            .collect()
+        self.0.read().unwrap().snapshot()
     }
 
     pub(crate) fn publish(&self, rows: impl IntoIterator<Item = Element>) {
@@ -371,8 +411,9 @@ mod tests {
         let filter = SearchFilter {
             aid: Some("SAVEBUTTON"),
             name: Some("save"),
-            control_type: Some("button"),
+            types: vec!["button"],
             exact: true,
+            ..SearchFilter::default()
         };
         let ids = |results: Results| {
             results
@@ -381,27 +422,97 @@ mod tests {
                 .map(|(row, _)| row.id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(index.search_with("", filter)), [1, 2]);
+        assert_eq!(ids(index.search_with("", filter.clone())), [1, 2]);
         assert_eq!(
             ids(index.search_with(
                 "",
                 SearchFilter {
                     exact: false,
-                    ..filter
+                    ..filter.clone()
                 }
             )),
             [1, 2, 5]
         );
-        assert!(ids(index.search_with("OtherId", filter)).is_empty());
+        assert!(ids(index.search_with("OtherId", filter.clone())).is_empty());
         assert!(
             ids(index.search_with(
                 "",
                 SearchFilter {
-                    control_type: Some("But"),
+                    types: vec!["But"],
                     ..filter
                 }
             ))
             .is_empty()
         );
+    }
+
+    #[test]
+    fn combines_windows_freshness_and_type_alternatives() {
+        let item = |id, window, name, kind: &str| {
+            let mut item = row(id, Some(window), name, "");
+            item.window = window;
+            item.control_type = Some(kind.into());
+            item
+        };
+        let index = Index::default();
+        index.publish([
+            row(1, None, "first window", ""),
+            item(2, 1, "Save", "Button"),
+            item(3, 1, "Save", "Edit"),
+            item(4, 1, "Save", "Text"),
+            item(5, 1, "Cancel", "Button"),
+            Element {
+                window: 6,
+                ..row(6, None, "second window", "")
+            },
+            item(7, 6, "Save", "Button"),
+        ]);
+        let filter = SearchFilter {
+            types: vec!["button", "Edit"],
+            windows: vec![1],
+            freshness: Some(FreshnessFilter::Current),
+            unavailable: &[3],
+            exact: true,
+            ..SearchFilter::default()
+        };
+        let ids = |filter| {
+            index
+                .search_with("Save", filter)
+                .rows
+                .iter()
+                .map(|(row, _)| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(SearchFilter {
+                unavailable: &[],
+                ..filter.clone()
+            }),
+            [2, 3]
+        );
+        assert_eq!(ids(filter.clone()), [2]);
+        assert_eq!(
+            ids(SearchFilter {
+                windows: vec![1, 6],
+                ..filter.clone()
+            }),
+            [2, 7]
+        );
+        index.mark_stale(1);
+        assert!(ids(filter.clone()).is_empty());
+        assert_eq!(
+            ids(SearchFilter {
+                freshness: Some(FreshnessFilter::Stale),
+                ..filter.clone()
+            }),
+            [2]
+        );
+        let unavailable = SearchFilter {
+            freshness: Some(FreshnessFilter::Unavailable),
+            ..filter
+        };
+        assert_eq!(ids(unavailable.clone()), [3]);
+        index.disconnect();
+        assert_eq!(ids(unavailable), [2, 3]);
     }
 }
