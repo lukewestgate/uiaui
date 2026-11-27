@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
     Backend, Config, Diagnostics, Element, Freshness, FreshnessFilter, LiveReply, OverlayStyle,
-    Picker, PickerMode, Request, Scope, SearchFilter, Session, Status, Target, TreeView,
-    Visibility, WatchOptions, WatchStream,
+    Picker, PickerMode, Request, Scope, SearchFilter, SearchOrder, Session, Status, Target,
+    TreeView, Visibility, WatchOptions, WatchStream,
 };
 
 pub mod picker;
@@ -417,6 +417,7 @@ pub struct SearchOptions {
     freshness: Option<FreshnessFilter>,
     visibility: Option<Visibility>,
     unavailable: Vec<u64>,
+    order: SearchOrder,
 }
 
 impl SearchOptions {
@@ -461,11 +462,13 @@ fn desktop_search_options_map_to_shared_filters() {
         "windows": [1, 2],
         "freshness": "unavailable",
         "visibility": "off-screen",
-        "unavailable": [9]
+        "unavailable": [9],
+        "order": "aid"
     }))
     .unwrap();
     let (query, filter) = options.filter(" Save ");
     assert_eq!(query, "");
+    assert_eq!(options.order, SearchOrder::AutomationId);
     assert_eq!(
         filter,
         SearchFilter {
@@ -492,7 +495,8 @@ pub async fn search(
     let active = app.state::<Desktop>().session(session)?;
     tauri::async_runtime::spawn_blocking(move || {
         let (query, filter) = options.filter(&text);
-        let results = active.search_with(query, filter);
+        let mut results = active.search_with(query, filter);
+        results.sort(options.order);
         SearchResponse {
             session,
             ids: results.rows.into_iter().map(|(row, _)| row.id).collect(),

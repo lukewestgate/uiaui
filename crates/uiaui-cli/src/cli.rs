@@ -11,8 +11,8 @@ use std::thread;
 use std::time::Duration;
 use uiaui_core::{
     Backend, Config, Connection, Element, ElementId, Freshness, FreshnessFilter, LiveReply, Picker,
-    PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target,
-    Timing, TreeView, Visibility, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
+    PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, SearchOrder, Session, Status,
+    Target, Timing, TreeView, Visibility, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -45,6 +45,7 @@ Use --window ID with a root from children, or --freshness current|stale|unavaila
 Use --visibility on-screen|off-screen|unknown to filter indexed visibility.
 Repeat --type or --window to match any listed value in that category.
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
+Search accepts --sort relevance|name|aid|type (default: relevance).
 <command> > <file>                Write formatted output to a UTF-8 file
 help, ?                           Show commands
 quit, q, exit                     Exit the inspector";
@@ -57,7 +58,7 @@ enum Command<'a> {
     Attach(usize),
     Pick(PickKind),
     Detach,
-    Search(Cow<'a, str>, SearchFilter<'a>),
+    Search(Cow<'a, str>, SearchFilter<'a>, SearchOrder),
     More,
     Children(Option<Selector<'a>>),
     Dump(Option<Selector<'a>>),
@@ -100,6 +101,7 @@ enum Selector<'a> {
 struct Arguments<'a> {
     positional: Vec<&'a str>,
     filter: SearchFilter<'a>,
+    order: Option<SearchOrder>,
     special: bool,
     fields: Option<&'a str>,
     interval: Option<&'a str>,
@@ -164,6 +166,20 @@ fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
                 });
                 continue;
             }
+            "--sort" if mode == ArgumentMode::Search => {
+                if args.order.is_some() {
+                    return Err("Duplicate option --sort.".into());
+                }
+                let value = option_value(&mut rest, word)?;
+                args.order = Some(match value.to_ascii_lowercase().as_str() {
+                    "relevance" => SearchOrder::Relevance,
+                    "name" => SearchOrder::Name,
+                    "aid" => SearchOrder::AutomationId,
+                    "type" => SearchOrder::ControlType,
+                    _ => return Err("Expected relevance, name, aid, or type after --sort.".into()),
+                });
+                continue;
+            }
             "--fields" if mode == ArgumentMode::Watch => &mut args.fields,
             "--interval" if mode == ArgumentMode::Watch => &mut args.interval,
             "--exact" => return Err("Duplicate option --exact.".into()),
@@ -192,6 +208,7 @@ fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgumentMode {
     Default,
+    Search,
     Highlight,
     Inspect,
     Watch,
@@ -284,7 +301,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         "pick" if rest.eq_ignore_ascii_case("element") => Command::Pick(PickKind::Element),
         "detach" if rest.is_empty() => Command::Detach,
         "search" => {
-            let args = arguments(rest, ArgumentMode::Default)?;
+            let args = arguments(rest, ArgumentMode::Search)?;
             let query = if args.used_options {
                 Cow::Owned(args.positional.join(" "))
             } else if let [one] = args.positional.as_slice() {
@@ -295,7 +312,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
             if args.filter.exact && query.trim().is_empty() && !args.has_filters() {
                 return Err("Use --exact with search text or a filter.".into());
             }
-            Command::Search(query, args.filter)
+            Command::Search(query, args.filter, args.order.unwrap_or_default())
         }
         "more" if rest.is_empty() => Command::More,
         "children" => Command::Children(selector(&arguments(rest, ArgumentMode::Default)?)?),
@@ -582,9 +599,10 @@ impl Shell {
                 self.page = None;
                 "Detached.".into()
             }
-            Command::Search(query, filter) => {
+            Command::Search(query, filter, order) => {
                 let session = self.session()?;
-                let rows = session.search_with(&query, filter);
+                let mut rows = session.search_with(&query, filter);
+                rows.sort(order);
                 self.page = Some(Page {
                     rows,
                     offset: 0,
@@ -1486,7 +1504,8 @@ mod tests {
             parse(" search  File   Name "),
             Ok(Some(Command::Search(
                 Cow::Borrowed("File   Name"),
-                SearchFilter::default()
+                SearchFilter::default(),
+                SearchOrder::Relevance,
             )))
         );
         assert_eq!(
@@ -1513,7 +1532,8 @@ mod tests {
             parse(command),
             Ok(Some(Command::Search(
                 Cow::Borrowed("Score > 50"),
-                SearchFilter::default()
+                SearchFilter::default(),
+                SearchOrder::Relevance,
             )))
         );
         assert_eq!(path, Some(Path::new(r"results folder\search.txt")));
@@ -1592,7 +1612,8 @@ mod tests {
                     windows: vec![1, 4],
                     freshness: Some(FreshnessFilter::Stale),
                     ..SearchFilter::default()
-                }
+                },
+                SearchOrder::Relevance,
             )))
         );
         for invalid in [
@@ -1616,7 +1637,7 @@ mod tests {
             ("unknown", Visibility::Unknown),
         ] {
             let command = format!("search --visibility {value}");
-            let Ok(Some(Command::Search(_, filter))) = parse(&command) else {
+            let Ok(Some(Command::Search(_, filter, _))) = parse(&command) else {
                 panic!("Expected a search for {value}.");
             };
             assert_eq!(filter.visibility, Some(visibility));
@@ -1624,6 +1645,29 @@ mod tests {
         assert!(parse("search --visibility").is_err());
         assert!(parse("search --visibility hidden").is_err());
         assert!(parse("search --visibility unknown --visibility off-screen").is_err());
+    }
+
+    #[test]
+    fn parses_search_order_and_keeps_it_out_of_element_selectors() {
+        for (value, order) in [
+            ("relevance", SearchOrder::Relevance),
+            ("NAME", SearchOrder::Name),
+            ("aid", SearchOrder::AutomationId),
+            ("type", SearchOrder::ControlType),
+        ] {
+            let command = format!("search --type Button --sort {value}");
+            assert!(
+                matches!(parse(&command), Ok(Some(Command::Search(_, _, parsed))) if parsed == order)
+            );
+        }
+        for invalid in [
+            "search --sort",
+            "search --sort date",
+            "search --sort aid --sort name",
+            "inspect --sort name",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

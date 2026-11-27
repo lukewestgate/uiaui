@@ -117,20 +117,18 @@ export type SearchOptions = Pick<Filters, "field" | "types" | "windows"> & {
   visibility: Visibility | null;
   exact: boolean;
   unavailable: number[];
+  order: Sort;
 };
 
 export const filtersFor = (field: SearchField): Filters =>
   ({ field, types: [], windows: [], freshness: "all", visibility: "all" });
 
-export function arrangeRows(entries: Map<number, Entry>, ranking: readonly number[], sort: Sort): Entry[] {
+export function arrangeRows(entries: Map<number, Entry>, ranking: readonly number[]): Entry[] {
   const rows: Entry[] = [];
   for (const id of ranking) {
     const entry = entries.get(id);
     if (entry) rows.push(entry);
   }
-  const value = (row: ElementRow) => sort === "name" ? label(row) : sort === "aid" ? row.automation_id : row.control_type;
-  if (sort !== "relevance") rows.sort(([a], [b]) =>
-    (value(a) || "").localeCompare(value(b) || "", undefined, { numeric: true, sensitivity: "base" }) || a.id - b.id);
   return rows;
 }
 

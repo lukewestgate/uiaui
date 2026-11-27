@@ -17,8 +17,8 @@ describe("indexed inspector views", () => {
       [4, [row(4, 1, "Apply"), "Indexed"]],
     ]);
     const ranking = [4, 2, 3, 1];
-    expect(arrangeRows(entries, ranking, "relevance").map(entry => entry[0].id)).toEqual(ranking);
-    expect(arrangeRows(entries, [3, 5, 2, 4], "name").map(entry => entry[0].id)).toEqual([4, 3, 2]);
+    expect(arrangeRows(entries, ranking).map(entry => entry[0].id)).toEqual(ranking);
+    expect(arrangeRows(entries, [3, 5, 2, 4]).map(entry => entry[0].id)).toEqual([3, 2, 4]);
   });
   it("projects only expanded branches without changing element identities", () => {
     const root: Entry = [row(1, null, "Editor", "Window"), "Indexed"];

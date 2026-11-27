@@ -102,11 +102,12 @@ function App() {
     return { text, options: { field, types, windows: windowFilters,
       freshness: freshness === "all" ? null : freshness, exact: mode === "exact",
       visibility: visibility === "all" ? null : visibility,
+      order: sort,
       unavailable: searchUnavailable ? [...searchUnavailable] : [] } };
-  }, [query, field, types, windowFilters, freshness, visibility, mode, searchUnavailable]);
+  }, [query, field, types, windowFilters, freshness, visibility, mode, sort, searchUnavailable]);
   const searching = indexedSearch !== null;
   const results = useMemo(() => indexedSearch && ranking?.search === indexedSearch
-    ? arrangeRows(index, ranking.ids, sort) : [], [index, indexedSearch, ranking, sort]);
+    ? arrangeRows(index, ranking.ids) : [], [index, indexedSearch, ranking]);
   const kinds = useMemo(() => [...new Set(entries.map(([row]) => row.control_type ?? "Unknown"))].sort(), [entries]);
   const windows = (children.get(null) ?? []).map(entry => entry[0]);
   const selectedRow = selected == null ? null : index.get(selected)?.[0] ?? retained;

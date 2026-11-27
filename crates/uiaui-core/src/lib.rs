@@ -14,6 +14,8 @@ mod picker;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
+mod search_order;
+#[cfg(windows)]
 mod tracking;
 
 #[cfg(windows)]
@@ -29,5 +31,7 @@ pub use picker::{Picker, PickerEvent, PickerMode};
 pub use platform::overlay::OverlayStyle;
 #[cfg(windows)]
 pub use platform::{Scope, Target};
+#[cfg(windows)]
+pub use search_order::SearchOrder;
 #[cfg(windows)]
 pub use tracking::{PropertyChange, WatchInfo, WatchOptions, WatchStream, WatchUpdate};
