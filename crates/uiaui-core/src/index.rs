@@ -82,6 +82,20 @@ impl Index {
         self.0.read().unwrap().rows.get(&id).cloned()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn element_path(&self, id: ElementId) -> Option<Vec<Arc<Element>>> {
+        let data = self.0.read().unwrap();
+        let mut path = Vec::new();
+        let mut cursor = Some(id);
+        while let Some(id) = cursor {
+            let row = data.rows.get(&id)?;
+            cursor = row.parent;
+            path.push(Arc::clone(row));
+        }
+        path.reverse();
+        Some(path)
+    }
+
     pub fn entry(&self, id: ElementId) -> Option<(Arc<Element>, Freshness)> {
         let data = self.0.read().unwrap();
         Some((data.rows.get(&id)?.clone(), data.freshness(Some(id))))
@@ -278,6 +292,24 @@ mod tests {
             discovered_at: SystemTime::UNIX_EPOCH,
             validated_at: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn element_path_follows_the_indexed_parents_from_the_root() {
+        let index = Index::default();
+        index.publish([
+            row(10, None, "window", ""),
+            row(3, Some(10), "branch", ""),
+            row(2, Some(3), "element", ""),
+            row(5, Some(10), "sibling", ""),
+        ]);
+        let path = index.element_path(2).unwrap();
+        assert_eq!(
+            path.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [10, 3, 2]
+        );
+        assert!(index.element_path(4).is_none());
     }
 
     #[test]

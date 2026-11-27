@@ -1,4 +1,4 @@
-﻿use super::{PickerHit, PickerInput, PickerMode, PickerPoint, PickerSample};
+use super::{PickerHit, PickerInput, PickerMode, PickerPoint, PickerSample};
 use crate::{Backend, Connection, ElementId, Session};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -63,8 +63,23 @@ impl Picker {
         let event = match &sample.mode {
             PickerMode::Off => None,
             PickerMode::Windows => self.poll_window(backend, &sample),
-            &PickerMode::Elements { session, .. } => {
-                self.poll_element(backend, session, &sample, now)
+            &PickerMode::Elements { session, once, .. } => {
+                let event = if sample.cancelled {
+                    Some(PickerEvent::Cancelled)
+                } else {
+                    self.poll_element(backend, session, once, &sample, now)
+                };
+                if once && event.is_some() {
+                    let cancelled = self.input.finish_once(sample.generation)?;
+                    self.preview = None;
+                    if cancelled {
+                        Some(PickerEvent::Cancelled)
+                    } else {
+                        event
+                    }
+                } else {
+                    event
+                }
             }
         };
         // Clear a preview as soon as the key is released or the pointer moves
@@ -86,7 +101,7 @@ impl Picker {
         if !sample.cancelled && sample.click.is_none() {
             return None;
         }
-        let cancelled = self.input.finish_window(sample.generation)?;
+        let cancelled = self.input.finish_once(sample.generation)?;
         self.preview = None;
         match sample.click {
             Some(point) if !cancelled => {
@@ -101,6 +116,7 @@ impl Picker {
         &mut self,
         backend: &Backend,
         session: u64,
+        once: bool,
         sample: &PickerSample,
         now: Instant,
     ) -> Option<PickerEvent> {
@@ -111,6 +127,12 @@ impl Picker {
                     Connection::Unavailable | Connection::Detached
                 )
         }) {
+            if once {
+                return Some(PickerEvent::Element {
+                    session,
+                    result: Err("The target is no longer available.".into()),
+                });
+            }
             self.set_mode(backend, PickerMode::Off);
             return None;
         }
@@ -188,6 +210,12 @@ impl ElementPicker {
             return Some(ElementUpdate::Unavailable);
         }
         let update = self.take_result(sample.generation, now);
+        if matches!(
+            update,
+            Some(ElementUpdate::Selected(_) | ElementUpdate::Unavailable)
+        ) {
+            return update;
+        }
         if self.lookup.is_none() && now >= self.next_lookup {
             let request = match &self.click {
                 Some(click) => Some((click.point, true, click.runtime_id.is_none())),

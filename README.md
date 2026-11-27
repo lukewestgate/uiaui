@@ -8,7 +8,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | --- | --- | --- | --- | --- |
 | Target attachment | Both | Choose a target, target switcher, **Disconnect Target** | `targets`, `attach`, `detach` | Attach to an entire process or one window. Each client owns its session. |
 | Pick a window | Both | **Pick window** in the target chooser or switcher | `pick window` in an interactive terminal | Outline eligible windows on hover, attach on click, and preserve the current session on Escape. |
-| Pick an element | Planned gap | **Pick elements**, then hold the key configured in Settings and click | Planned `pick element` | Preview within the attached scope, capture the click, and retry while the branch indexes. Desktop reveals the element. CLI will print its element ID and ancestor path. |
+| Pick an element | Both | **Pick elements**, then hold the key configured in Settings and click | `pick element` in an interactive terminal | Preview within the attached scope, capture the click, and retry while the branch indexes. Desktop reveals the element. CLI prints its element ID and ancestor path. |
 | Browse the tree | Both | Expand or collapse branches in the tree pane | `children [selector]` | Browse indexed parent and child relationships in the attached scope. |
 | Select a tree view | Planned gap | Settings → Discovery and freshness → **UI Automation tree** | Raw today. Planned `--tree-view raw\|control` | Raw is the default. Changing views in an attached desktop session rebuilds the index and invalidates element IDs. |
 | Refresh and reconcile | Both | Target menu → **Refresh Current Scope** or **Refresh Selected Branch**. Reconciliation intervals in Settings | `refresh [selector]`, `--reconcile-min`, `--reconcile-max` | Refresh the scope or one branch. Periodic reconciliation covers changes without usable UIA events. |
@@ -72,6 +72,8 @@ highlight 17
 Use a selector from your own `targets` output and the number from an element's `[#id]` label. Process selections follow the process's top-level windows. Window selections stay scoped to the chosen window.
 
 In an interactive terminal, run `pick window` to attach by pointing at a window. Hover to preview its outline and click to attach. The CLI clears the outline, prints the target name and PID, and returns to the prompt. Press Escape to return to the prompt with your current session intact.
+
+With a target attached, run `pick element`, then hover over and click an element in that target. The CLI clears the preview and prints the picked element ID and its path from the tree root. Use the numeric ID with `inspect`, `dump`, `highlight`, or `watch` in the same session. Press Escape to cancel, including while the clicked branch is indexing.
 
 To search by AutomationId, type `search SaveButton` with the ID you want. Search checks both Name and AutomationId and puts exact AutomationId matches first.
 

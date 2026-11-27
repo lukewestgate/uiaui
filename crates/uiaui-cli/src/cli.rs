@@ -21,6 +21,7 @@ const HELP: &str = "\
 targets, t                        List processes and their windows
 attach, a <number>                Attach to a target from the latest list
 pick window                       Click a window to attach (interactive only)
+pick element                      Click an element to show its ID and path (interactive only)
 detach, dt                        End the current session
 search, s [text] [filters]        Search indexed Names and AutomationIds
 more, m                           Show the next page of results
@@ -46,7 +47,7 @@ type Res<T> = Result<T, String>;
 enum Command<'a> {
     Targets,
     Attach(usize),
-    PickWindow,
+    Pick(PickKind),
     Detach,
     Search(Cow<'a, str>, SearchFilter<'a>),
     More,
@@ -62,6 +63,21 @@ enum Command<'a> {
     Diagnostics,
     Help,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickKind {
+    Window,
+    Element,
+}
+
+impl PickKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Element => "element",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +226,8 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
                 .filter(|i| *i > 0)
                 .ok_or_else(bad_args)?,
         ),
-        "pick" if rest.eq_ignore_ascii_case("window") => Command::PickWindow,
+        "pick" if rest.eq_ignore_ascii_case("window") => Command::Pick(PickKind::Window),
+        "pick" if rest.eq_ignore_ascii_case("element") => Command::Pick(PickKind::Element),
         "detach" if rest.is_empty() => Command::Detach,
         "search" => {
             let args = arguments(rest, ArgumentMode::Default)?;
@@ -397,29 +414,65 @@ impl Shell {
         )
     }
 
-    fn pick_window(&mut self, interactive: bool) -> Res<String> {
+    fn pick(&mut self, kind: PickKind, interactive: bool) -> Res<String> {
         if !interactive {
-            return Err("pick window requires an interactive terminal.".into());
+            return Err(format!(
+                "pick {} requires an interactive terminal.",
+                kind.name()
+            ));
         }
+        let (mode, instructions) = match kind {
+            PickKind::Window => (
+                PickerMode::Windows,
+                "Hover over a window and click to attach.",
+            ),
+            PickKind::Element => {
+                let session = self.session()?;
+                if session.status().connection == Connection::Unavailable {
+                    return Err("The target is no longer available.".into());
+                }
+                (
+                    PickerMode::Elements {
+                        session: session.id(),
+                        target: session.target().clone(),
+                        once: true,
+                    },
+                    "Hover over an element in the attached target and click to select it.",
+                )
+            }
+        };
         // Keep the hook alive after each pick so it can swallow the captured
         // click or Escape key release even after returning to the prompt.
         if self.picker.is_none() {
             self.picker = Some(Picker::start(None)?);
         }
         let picker = self.picker.as_mut().unwrap();
-        println!("Hover over a window and click to attach. Press Escape to cancel.");
-        picker.set_mode(&self.backend, PickerMode::Windows);
-        loop {
-            match picker.poll(&mut self.backend) {
-                Some(PickerEvent::Window(result)) => {
-                    return result.map(|session| self.finish_attach(&session));
-                }
-                Some(PickerEvent::Cancelled) => return Ok("Window pick cancelled.".into()),
-                Some(PickerEvent::Element { .. }) => {
-                    unreachable!("window picker emitted an element")
-                }
-                None => thread::sleep(Picker::POLL_INTERVAL),
+        println!("{instructions} Press Escape to cancel.");
+        picker.set_mode(&self.backend, mode);
+        let event = loop {
+            if let Some(event) = picker.poll(&mut self.backend) {
+                break event;
             }
+            thread::sleep(Picker::POLL_INTERVAL);
+        };
+        match event {
+            PickerEvent::Window(result) => result.map(|session| self.finish_attach(&session)),
+            PickerEvent::Element { session, result } => {
+                let id = result?;
+                let active = self.session()?;
+                if active.id() != session {
+                    return Err("The target session changed.".into());
+                }
+                let path = active
+                    .element_path(id)
+                    .ok_or("The picked element is no longer indexed.")?;
+                Ok(picked_element_text(id, &path))
+            }
+            PickerEvent::Cancelled => Ok(match kind {
+                PickKind::Window => "Window pick cancelled.",
+                PickKind::Element => "Element pick cancelled.",
+            }
+            .into()),
         }
     }
 
@@ -458,7 +511,7 @@ impl Shell {
                 let session = self.backend.attach(target)?;
                 self.finish_attach(&session)
             }
-            Command::PickWindow => self.pick_window(interactive)?,
+            Command::Pick(kind) => self.pick(kind, interactive)?,
             Command::Detach => {
                 self.current.store(0, Ordering::Release);
                 self.backend.detach()?;
@@ -680,6 +733,15 @@ fn write_element(output: &mut String, row: &Element, state: Option<&str>) {
     if let Some(state) = state {
         let _ = write!(output, "  [{state}]");
     }
+}
+
+fn picked_element_text(id: ElementId, path: &[Arc<Element>]) -> String {
+    let mut output = format!("Picked element [#{id}]\nAncestor path (root to element)");
+    for row in path {
+        output.push_str("\n  ");
+        write_element(&mut output, row, None);
+    }
+    output
 }
 
 fn render_tree(
@@ -1230,10 +1292,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_pick_window_without_extra_arguments() {
-        assert_eq!(parse("PiCk WINDOW"), Ok(Some(Command::PickWindow)));
+    fn parses_pick_commands_without_extra_arguments() {
+        assert_eq!(
+            parse("PiCk WINDOW"),
+            Ok(Some(Command::Pick(PickKind::Window)))
+        );
+        assert_eq!(
+            parse("pick ELEMENT"),
+            Ok(Some(Command::Pick(PickKind::Element)))
+        );
         assert!(parse("pick").is_err());
         assert!(parse("pick window 1").is_err());
+        assert!(parse("pick element 1").is_err());
+    }
+
+    #[test]
+    fn formats_a_pick_with_its_element_id_and_path() {
+        let row = |id, parent, name: &str, kind: &str| {
+            Arc::new(Element {
+                id,
+                parent,
+                window: 1,
+                name: Some(name.into()),
+                automation_id: None,
+                control_type: Some(kind.into()),
+                discovered_at: std::time::SystemTime::UNIX_EPOCH,
+                validated_at: None,
+            })
+        };
+        let path = [
+            row(1, None, "Settings", "Window"),
+            row(9, Some(1), "Save", "Button"),
+        ];
+        assert_eq!(
+            picked_element_text(9, &path),
+            "Picked element [#9]\nAncestor path (root to element)\n  [#1] Window \"Settings\"\n  [#9] Button \"Save\""
+        );
     }
 
     #[test]

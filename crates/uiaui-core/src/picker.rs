@@ -16,7 +16,11 @@ pub use controller::{Picker, PickerEvent};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerMode {
     Off,
-    Elements { session: u64, target: Target },
+    Elements {
+        session: u64,
+        target: Target,
+        once: bool,
+    },
     Windows,
 }
 
@@ -24,9 +28,13 @@ impl PickerMode {
     fn accepts_input(&self, key_held: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Off => false,
-            Self::Elements { .. } => key_held(),
-            Self::Windows => true,
+            Self::Elements { once: false, .. } => key_held(),
+            Self::Windows | Self::Elements { once: true, .. } => true,
         }
+    }
+
+    fn is_one_shot(&self) -> bool {
+        matches!(self, Self::Windows | Self::Elements { once: true, .. })
     }
 }
 
@@ -86,6 +94,7 @@ struct Input {
     key: Option<u8>,
     generation: u64,
     click: Option<PickerPoint>,
+    click_captured: bool,
     cancelled: bool,
     swallow_click_up: bool,
     swallow_escape_up: bool,
@@ -95,7 +104,26 @@ impl Input {
     fn reset(&mut self) {
         self.generation += 1;
         self.click = None;
+        self.click_captured = false;
         self.cancelled = false;
+    }
+
+    fn capture_click(&mut self, point: PickerPoint) {
+        if !self.mode.is_one_shot() || !self.click_captured {
+            self.click = Some(point);
+        }
+        self.click_captured = true;
+        self.swallow_click_up = true;
+    }
+
+    fn cancel_on_escape(&mut self) -> bool {
+        if !self.mode.is_one_shot() {
+            return self.swallow_escape_up;
+        }
+        self.click = None;
+        self.cancelled = true;
+        self.swallow_escape_up = true;
+        true
     }
 }
 
@@ -106,6 +134,7 @@ impl PickerInput {
             key,
             generation: 0,
             click: None,
+            click_captured: false,
             cancelled: false,
             swallow_click_up: false,
             swallow_escape_up: false,
@@ -134,15 +163,15 @@ impl PickerInput {
         let mut input = self.0.lock().unwrap();
         if input.key != Some(key) {
             input.key = Some(key);
-            if matches!(input.mode, PickerMode::Elements { .. }) {
+            if matches!(input.mode, PickerMode::Elements { once: false, .. }) {
                 input.reset();
             }
         }
     }
 
-    pub fn finish_window(&self, generation: u64) -> Option<bool> {
+    pub fn finish_once(&self, generation: u64) -> Option<bool> {
         let mut input = self.0.lock().unwrap();
-        if input.generation != generation || input.mode != PickerMode::Windows {
+        if input.generation != generation || !input.mode.is_one_shot() {
             return None;
         }
         let cancelled = input.cancelled;
@@ -269,8 +298,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
                 let Some(picked) = point_at(event.pt, &input.mode) else {
                     return false;
                 };
-                input.click = Some(picked);
-                input.swallow_click_up = true;
+                input.capture_click(picked);
                 true
             })
         {
@@ -289,13 +317,7 @@ unsafe extern "system" fn keyboard(code: i32, message: WPARAM, data: LPARAM) -> 
                 if event.flags.contains(LLKHF_UP) {
                     return std::mem::take(&mut input.swallow_escape_up);
                 }
-                if input.mode != PickerMode::Windows {
-                    return input.swallow_escape_up;
-                }
-                input.click = None;
-                input.cancelled = true;
-                input.swallow_escape_up = true;
-                true
+                input.cancel_on_escape()
             })
         {
             return LRESULT(1);
@@ -317,9 +339,8 @@ fn with_input(callback: impl FnOnce(&mut Input) -> bool) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_element_picking_requires_the_hotkey() {
-        let element_mode = PickerMode::Elements {
+    fn element_mode(once: bool) -> PickerMode {
+        PickerMode::Elements {
             session: 1,
             target: Target {
                 pid: 1,
@@ -328,30 +349,51 @@ mod tests {
                 born: 0,
                 window: Some(1),
             },
-        };
-        assert!(PickerMode::Windows.accepts_input(|| false));
-        assert!(!PickerMode::Off.accepts_input(|| true));
-        assert!(!element_mode.accepts_input(|| false));
-        assert!(element_mode.accepts_input(|| true));
+            once,
+        }
     }
 
     #[test]
-    fn escape_takes_precedence_over_a_sampled_window_click() {
-        let input = PickerInput(Arc::new(Mutex::new(Input {
-            mode: PickerMode::Windows,
-            key: Some(17),
-            generation: 1,
-            click: None,
-            cancelled: false,
-            swallow_click_up: true,
-            swallow_escape_up: false,
-        })));
-        input.0.lock().unwrap().cancelled = true;
+    fn only_persistent_element_picking_requires_the_hotkey() {
+        assert!(PickerMode::Windows.accepts_input(|| false));
+        assert!(!PickerMode::Off.accepts_input(|| true));
+        assert!(element_mode(true).accepts_input(|| false));
+        assert!(!element_mode(false).accepts_input(|| false));
+        assert!(element_mode(false).accepts_input(|| true));
+    }
 
-        assert_eq!(input.finish_window(1), Some(true));
-        assert_eq!(input.finish_window(1), None);
-        let state = input.0.lock().unwrap();
-        assert_eq!(state.mode, PickerMode::Off);
-        assert!(state.swallow_click_up);
+    #[test]
+    fn escape_takes_precedence_after_the_first_one_shot_click() {
+        for mode in [PickerMode::Windows, element_mode(true)] {
+            let point = PickerPoint {
+                point: POINT::default(),
+                window: 1,
+                pid: 1,
+            };
+            let input = PickerInput(Arc::new(Mutex::new(Input {
+                mode,
+                key: None,
+                generation: 1,
+                click: None,
+                click_captured: false,
+                cancelled: false,
+                swallow_click_up: false,
+                swallow_escape_up: false,
+            })));
+            {
+                let mut state = input.0.lock().unwrap();
+                state.capture_click(point);
+                assert_eq!(state.click.take(), Some(point));
+                state.capture_click(point);
+                assert_eq!(state.click, None);
+                assert!(state.cancel_on_escape());
+            }
+            assert_eq!(input.finish_once(1), Some(true));
+            assert_eq!(input.finish_once(1), None);
+            let state = input.0.lock().unwrap();
+            assert_eq!(state.mode, PickerMode::Off);
+            assert!(state.swallow_click_up);
+            assert!(state.swallow_escape_up);
+        }
     }
 }

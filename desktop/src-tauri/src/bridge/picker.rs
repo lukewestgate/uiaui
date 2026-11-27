@@ -43,6 +43,7 @@ pub fn configure_picker(state: State<Desktop>, mode: Mode, session: Option<u64>)
             PickerMode::Elements {
                 session: active.id(),
                 target: active.target().clone(),
+                once: false,
             }
         }
     };

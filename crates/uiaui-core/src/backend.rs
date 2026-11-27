@@ -158,6 +158,10 @@ impl Session {
         self.0.index.element(id)
     }
 
+    pub fn element_path(&self, id: ElementId) -> Option<Vec<Arc<Element>>> {
+        self.0.index.element_path(id)
+    }
+
     pub fn entry(&self, id: ElementId) -> Option<(Arc<Element>, Freshness)> {
         self.0.index.entry(id)
     }
