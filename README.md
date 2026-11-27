@@ -2,6 +2,30 @@
 
 A Windows inspector for the accessibility elements exposed by another app. The shared Rust core owns indexing, scheduling, inspection, highlighting, and watches. The portable CLI and the Tauri desktop app each run an independent inspection session.
 
+## Desktop and CLI capability catalog
+
+| Capability | Status | Desktop entry point | CLI entry point | Shared behavior and parity target |
+| --- | --- | --- | --- | --- |
+| Target attachment | Both | Choose a target, target switcher, **Disconnect Target** | `targets`, `attach`, `detach` | Attach to an entire process or one window. Each client owns its session. |
+| Pick a window | Planned gap | **Pick window** in the target chooser or switcher | Planned `pick window` | Outline eligible windows on hover, attach on click, and preserve the current session on Escape. |
+| Pick an element | Planned gap | **Pick elements**, then hold the key configured in Settings and click | Planned `pick element` | Preview within the attached scope, capture the click, and retry while the branch indexes. Desktop reveals the element. CLI will print its element ID and ancestor path. |
+| Browse the tree | Both | Expand or collapse branches in the tree pane | `children [selector]` | Browse indexed parent and child relationships in the attached scope. |
+| Select a tree view | Planned gap | Settings → Discovery and freshness → **UI Automation tree** | Raw today. Planned `--tree-view raw\|control` | Raw is the default. Changing views in an attached desktop session rebuilds the index and invalidates element IDs. |
+| Refresh and reconcile | Both | Target menu → **Refresh Current Scope** or **Refresh Selected Branch**. Reconciliation intervals in Settings | `refresh [selector]`, `--reconcile-min`, `--reconcile-max` | Refresh the scope or one branch. Periodic reconciliation covers changes without usable UIA events. |
+| Control background discovery | Planned gap | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | Background discovery and events enabled by default. Prompt controls and `status` reporting planned | Explicit refresh remains available while background discovery is paused. |
+| Search text and control type | Both | Search bar and **Filters** | `search`, `--name`, `--aid`, `--exact`, `--type` | Search indexed names and AutomationIds with fuzzy or exact matching. |
+| Filter by window, freshness, and multiple types | Planned gap | **Filters** | Planned window and freshness filters and repeatable `--type` | Move matching into the core. Types combine with OR and filter categories combine with AND. Window filtering stays within the current session. |
+| Filter visibility and sort search results | Planned gap (later) | **Visibility** filter and result sort menu | Core relevance order today | Preserve distinct on-screen, off-screen, and unknown visibility states when adding CLI controls. |
+| Inspect live properties and patterns | Both | Select a row to open **Details** | `inspect <selector> --details` | Read available UIA properties and supported patterns. |
+| Highlight elements | Both | Hover rows, check rows, or enable **Follow selection** | `highlight <selector> [--hold]`, `unhighlight` | Outline elements where the target provides drawable bounds. Held outlines track the chosen elements. |
+| Style outlines and pin highlights incrementally | Planned gap (lower priority) | Highlighting settings and row checkboxes | A highlight command replaces the previous set | Desktop settings control border color, thickness, and labels. Rows can be added to or removed from the checked set independently. |
+| Watch property changes | Both | Select an element to watch its properties in **Details** | `watch`, `unwatch` | Track property changes on the original element identity. Desktop follows selection and CLI watches are explicit. |
+| Status and diagnostics | Both | Status bar and View → **Diagnostics** | `status`, `diagnostics` | Report coverage, freshness, timings, event activity, and recent errors. |
+| Layout and automatic selection | Client-specific | Pane layout, **Reveal in tree**, and selection after an element pick | — | Desktop workspace behavior. |
+| Paged output, tree dumps, and redirection | Client-specific | — | `more`, `dump [selector]`, `> file` | CLI output and scripting behavior. |
+
+When adding a shared capability, add its entry point to both clients or record the gap here in the same change.
+
 ## Desktop app and downloads
 
 Build both Windows x64 downloads from the repository root:
