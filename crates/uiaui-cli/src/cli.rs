@@ -10,9 +10,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 use uiaui_core::{
-    Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Request, Results, Scope,
-    SearchFilter, Session, Status, Target, Timing, WatchInfo, WatchOptions, WatchStream,
-    WatchUpdate,
+    Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Picker, PickerEvent,
+    PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target, Timing, WatchInfo,
+    WatchOptions, WatchStream, WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -20,6 +20,7 @@ const TREE_INDENT: &str = "  ";
 const HELP: &str = "\
 targets, t                        List processes and their windows
 attach, a <number>                Attach to a target from the latest list
+pick window                       Click a window to attach (interactive only)
 detach, dt                        End the current session
 search, s [text] [filters]        Search indexed Names and AutomationIds
 more, m                           Show the next page of results
@@ -45,6 +46,7 @@ type Res<T> = Result<T, String>;
 enum Command<'a> {
     Targets,
     Attach(usize),
+    PickWindow,
     Detach,
     Search(Cow<'a, str>, SearchFilter<'a>),
     More,
@@ -208,6 +210,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
                 .filter(|i| *i > 0)
                 .ok_or_else(bad_args)?,
         ),
+        "pick" if rest.eq_ignore_ascii_case("window") => Command::PickWindow,
         "detach" if rest.is_empty() => Command::Detach,
         "search" => {
             let args = arguments(rest, ArgumentMode::Default)?;
@@ -329,6 +332,7 @@ enum View {
 
 struct Shell {
     backend: Backend,
+    picker: Option<Picker>,
     targets: Vec<Target>,
     page: Option<Page>,
     current: Arc<AtomicU64>,
@@ -383,7 +387,43 @@ impl Shell {
         })
     }
 
-    fn command(&mut self, command: Command<'_>) -> Res<Outcome> {
+    fn finish_attach(&mut self, session: &Session) -> String {
+        self.current.store(session.id(), Ordering::Release);
+        self.page = None;
+        format!(
+            "Attaching to {} (PID {}). Indexing runs in the background.",
+            safe(&session.target().label),
+            session.target().pid
+        )
+    }
+
+    fn pick_window(&mut self, interactive: bool) -> Res<String> {
+        if !interactive {
+            return Err("pick window requires an interactive terminal.".into());
+        }
+        // Keep the hook alive after each pick so it can swallow the captured
+        // click or Escape key release even after returning to the prompt.
+        if self.picker.is_none() {
+            self.picker = Some(Picker::start(None)?);
+        }
+        let picker = self.picker.as_mut().unwrap();
+        println!("Hover over a window and click to attach. Press Escape to cancel.");
+        picker.set_mode(&self.backend, PickerMode::Windows);
+        loop {
+            match picker.poll(&mut self.backend) {
+                Some(PickerEvent::Window(result)) => {
+                    return result.map(|session| self.finish_attach(&session));
+                }
+                Some(PickerEvent::Cancelled) => return Ok("Window pick cancelled.".into()),
+                Some(PickerEvent::Element { .. }) => {
+                    unreachable!("window picker emitted an element")
+                }
+                None => thread::sleep(Picker::POLL_INTERVAL),
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command<'_>, interactive: bool) -> Res<Outcome> {
         let text = match command {
             Command::Targets => {
                 self.targets = self.backend.targets()?;
@@ -416,14 +456,9 @@ impl Shell {
                     .ok_or("Choose a number from the latest targets list.")?;
                 self.current.store(0, Ordering::Release);
                 let session = self.backend.attach(target)?;
-                self.current.store(session.id(), Ordering::Release);
-                self.page = None;
-                format!(
-                    "Attaching to {} (PID {}). Indexing runs in the background.",
-                    safe(&session.target().label),
-                    session.target().pid
-                )
+                self.finish_attach(&session)
             }
+            Command::PickWindow => self.pick_window(interactive)?,
             Command::Detach => {
                 self.current.store(0, Ordering::Release);
                 self.backend.detach()?;
@@ -1046,7 +1081,7 @@ fn handle_line(
     };
     match parse(command)
         .map_err(|error| format!("{error} Type help for usage."))
-        .and_then(|cmd| cmd.map(|cmd| shell.command(cmd)).transpose())
+        .and_then(|cmd| cmd.map(|cmd| shell.command(cmd, interactive)).transpose())
     {
         Ok(Some(Outcome::Quit)) if path.is_some() => {
             eprintln!("The quit command has no output to redirect.")
@@ -1141,6 +1176,7 @@ pub fn run() -> Res<()> {
     }
     let mut shell = Shell {
         backend: Backend::with_config(config)?,
+        picker: None,
         targets: Vec::new(),
         page: None,
         current: Arc::new(AtomicU64::new(0)),
@@ -1192,6 +1228,13 @@ pub fn run() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_pick_window_without_extra_arguments() {
+        assert_eq!(parse("PiCk WINDOW"), Ok(Some(Command::PickWindow)));
+        assert!(parse("pick").is_err());
+        assert!(parse("pick window 1").is_err());
+    }
 
     #[test]
     fn keeps_search_text_and_validates_element_arguments() {

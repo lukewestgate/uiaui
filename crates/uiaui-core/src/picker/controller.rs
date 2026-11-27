@@ -27,7 +27,7 @@ pub struct Picker {
 impl Picker {
     pub const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-    pub fn start(key: u8) -> Result<Self, String> {
+    pub fn start(key: Option<u8>) -> Result<Self, String> {
         Ok(Self {
             input: PickerInput::start(key)?,
             generation: 0,

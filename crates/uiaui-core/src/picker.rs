@@ -83,7 +83,7 @@ struct PickerInput(Arc<Mutex<Input>>);
 
 struct Input {
     mode: PickerMode,
-    key: u8,
+    key: Option<u8>,
     generation: u64,
     click: Option<PickerPoint>,
     cancelled: bool,
@@ -100,7 +100,7 @@ impl Input {
 }
 
 impl PickerInput {
-    pub fn start(key: u8) -> Result<Self, String> {
+    pub fn start(key: Option<u8>) -> Result<Self, String> {
         let state = Arc::new(Mutex::new(Input {
             mode: PickerMode::Off,
             key,
@@ -132,8 +132,8 @@ impl PickerInput {
 
     pub fn set_key(&self, key: u8) {
         let mut input = self.0.lock().unwrap();
-        if input.key != key {
-            input.key = key;
+        if input.key != Some(key) {
+            input.key = Some(key);
             if matches!(input.mode, PickerMode::Elements { .. }) {
                 input.reset();
             }
@@ -165,7 +165,7 @@ impl PickerInput {
                 input.key,
             )
         };
-        if !sample.cancelled && sample.mode.accepts_input(|| key_down(key)) {
+        if !sample.cancelled && sample.mode.accepts_input(|| key.is_some_and(key_down)) {
             let mut point = POINT::default();
             if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() {
                 sample.hover = point_at(point, &sample.mode);
@@ -262,7 +262,8 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
                 if kind == WM_LBUTTONUP {
                     return std::mem::take(&mut input.swallow_click_up);
                 }
-                if input.cancelled || !input.mode.accepts_input(|| key_down(input.key)) {
+                if input.cancelled || !input.mode.accepts_input(|| input.key.is_some_and(key_down))
+                {
                     return false;
                 }
                 let Some(picked) = point_at(event.pt, &input.mode) else {
@@ -338,7 +339,7 @@ mod tests {
     fn escape_takes_precedence_over_a_sampled_window_click() {
         let input = PickerInput(Arc::new(Mutex::new(Input {
             mode: PickerMode::Windows,
-            key: 17,
+            key: Some(17),
             generation: 1,
             click: None,
             cancelled: false,

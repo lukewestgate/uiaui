@@ -190,7 +190,7 @@ impl Desktop {
         if !preferences.picker_key.valid() {
             preferences.picker_key = PickerKey::default();
         }
-        let picker = Picker::start(preferences.picker_key.code);
+        let picker = Picker::start(Some(preferences.picker_key.code));
         Ok(Self {
             backend: Mutex::new(backend),
             catalog: Mutex::new(Catalog::default()),
