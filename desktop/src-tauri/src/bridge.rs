@@ -5,9 +5,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
-    Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, PickerInput,
-    PickerMode, Request, Scope, SearchFilter, Session, Status, Target, TreeView, WatchOptions,
-    WatchStream,
+    Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, Picker, PickerMode,
+    Request, Scope, SearchFilter, Session, Status, Target, TreeView, WatchOptions, WatchStream,
 };
 
 pub mod picker;
@@ -153,7 +152,7 @@ pub struct Desktop {
     catalog: Mutex<Catalog>,
     preferences: Mutex<Preferences>,
     watch_streams: Mutex<BTreeMap<u64, WatchRelay>>,
-    picker: Result<PickerInput>,
+    picker: Mutex<Result<Picker>>,
     path: PathBuf,
 }
 
@@ -191,22 +190,21 @@ impl Desktop {
         if !preferences.picker_key.valid() {
             preferences.picker_key = PickerKey::default();
         }
-        let picker = PickerInput::start(preferences.picker_key.code);
+        let picker = Picker::start(preferences.picker_key.code);
         Ok(Self {
             backend: Mutex::new(backend),
             catalog: Mutex::new(Catalog::default()),
             preferences: Mutex::new(preferences),
             watch_streams: Mutex::new(BTreeMap::new()),
-            picker,
+            picker: Mutex::new(picker),
             path,
         })
     }
 
     fn stop_picker(&self, backend: &Backend) {
-        if let Ok(picker) = &self.picker {
-            picker.set_mode(PickerMode::Off);
+        if let Ok(picker) = &mut *self.picker.lock().unwrap() {
+            picker.set_mode(backend, PickerMode::Off);
         }
-        backend.picker_preview(None);
     }
 
     fn session(&self, expected: u64) -> Result<Session> {
@@ -596,7 +594,7 @@ pub fn save_preferences(state: State<Desktop>, value: Preferences) -> Result<Opt
     std::fs::rename(temporary, path).map_err(|e| e.to_string())?;
     backend.configure(config)?;
     backend.overlay_style(overlay);
-    if let Ok(picker) = &state.picker {
+    if let Ok(picker) = &mut *state.picker.lock().unwrap() {
         picker.set_key(value.picker_key.code);
     }
     *preferences = value;

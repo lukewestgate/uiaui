@@ -22,7 +22,7 @@ pub use backend::{
 #[cfg(windows)]
 pub use diagnostics::{DiagnosticEvent, Diagnostics, Timing};
 #[cfg(windows)]
-pub use picker::{PickerHit, PickerInput, PickerMode, PickerPoint, PickerSample};
+pub use picker::{Picker, PickerEvent, PickerMode};
 #[cfg(windows)]
 pub use platform::overlay::OverlayStyle;
 #[cfg(windows)]

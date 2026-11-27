@@ -272,11 +272,11 @@ impl Backend {
         self.overlay.set_style(style);
     }
 
-    pub fn picker_preview(&self, bounds: Option<Bounds>) {
+    pub(crate) fn picker_preview(&self, bounds: Option<Bounds>) {
         self.overlay.picker_preview(bounds);
     }
 
-    pub fn pick_element(
+    pub(crate) fn pick_element(
         &self,
         session: u64,
         point: PickerPoint,

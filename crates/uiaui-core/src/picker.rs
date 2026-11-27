@@ -10,6 +10,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod controller;
+pub use controller::{Picker, PickerEvent};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerMode {
     Off,
@@ -28,7 +31,7 @@ impl PickerMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickerPoint {
+pub(crate) struct PickerPoint {
     pub(crate) point: POINT,
     pub(crate) window: isize,
     pid: u32,
@@ -62,13 +65,13 @@ impl PickerPoint {
     }
 }
 
-pub struct PickerHit {
+pub(crate) struct PickerHit {
     pub id: Option<ElementId>,
     pub bounds: Option<RECT>,
     pub runtime_id: Vec<i32>,
 }
 
-pub struct PickerSample {
+struct PickerSample {
     pub generation: u64,
     pub mode: PickerMode,
     pub hover: Option<PickerPoint>,
@@ -76,7 +79,7 @@ pub struct PickerSample {
     pub cancelled: bool,
 }
 
-pub struct PickerInput(Arc<Mutex<Input>>);
+struct PickerInput(Arc<Mutex<Input>>);
 
 struct Input {
     mode: PickerMode,
@@ -135,10 +138,6 @@ impl PickerInput {
                 input.reset();
             }
         }
-    }
-
-    pub fn is_current(&self, generation: u64) -> bool {
-        self.0.lock().unwrap().generation == generation
     }
 
     pub fn finish_window(&self, generation: u64) -> Option<bool> {
