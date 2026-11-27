@@ -15,7 +15,8 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Control background discovery | Both | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | `pause`, `resume`, `events on\|off`, `status` | Pause automatic scans independently of event subscriptions. Explicit refresh remains available while background discovery is paused. |
 | Search text and control type | Both | Search bar and **Filters** | `search`, `--name`, `--aid`, `--exact`, `--type` | Search indexed names and AutomationIds with fuzzy or exact matching. |
 | Filter by window, freshness, and multiple types | Both | **Filters** | `--window ID`, `--freshness current\|stale\|unavailable`, repeatable `--type` | Values within the type or window category combine with OR. Different categories combine with AND. Window IDs belong to the current session. |
-| Filter visibility and sort search results | Planned gap (later) | **Visibility** filter and result sort menu | Core relevance order today | Preserve distinct on-screen, off-screen, and unknown visibility states when adding CLI controls. |
+| Filter visibility | Both | **Visibility** filter | `--visibility on-screen\|off-screen\|unknown` | Match indexed visibility. Unknown means the provider did not supply a usable value. |
+| Sort search results | Planned gap (later) | Result sort menu | Core relevance order today | Sort indexed results by relevance, name, AutomationId, or control type. |
 | Inspect live properties and patterns | Both | Select a row to open **Details** | `inspect <selector> --details` | Read available UIA properties and supported patterns. |
 | Highlight elements | Both | Hover rows, check rows, or enable **Follow selection** | `highlight <selector> [--hold]`, `unhighlight` | Outline elements where the target provides drawable bounds. Held outlines track the chosen elements. |
 | Style outlines and pin highlights incrementally | Planned gap (lower priority) | Highlighting settings and row checkboxes | A highlight command replaces the previous set | Desktop settings control border color, thickness, and labels. Rows can be added to or removed from the checked set independently. |
@@ -82,6 +83,8 @@ To search by AutomationId, type `search SaveButton` with the ID you want. Search
 Use `--aid`, `--name`, `--type`, `--window`, and `--freshness` to narrow results. Different filter categories must all match. Repeat `--type` or `--window` to match any value in that category. Name and AutomationId use fuzzy matching by default. Add `--exact` for full case-insensitive text matches. Control types such as `Button` always match the full type, ignoring case.
 
 Run `children` to find the root element IDs for `--window` in the current session. Use `--freshness current` for indexed elements with no known staleness, `--freshness stale` for elements awaiting revalidation, or `--freshness unavailable` for retained results after the target closes. Desktop live checks can also mark individual elements unavailable.
+
+Use `--visibility on-screen`, `--visibility off-screen`, or `--visibility unknown` to filter by indexed visibility. The index uses UI Automation's off-screen property and treats hidden or minimized windows as off-screen. Use `refresh` to update the index when the provider's visibility changes.
 
 ```text
 search --aid SaveButton --type Button --exact

@@ -1,4 +1,4 @@
-use crate::{Element, TreeView};
+use crate::{Element, TreeView, Visibility};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
@@ -192,18 +192,25 @@ pub(crate) struct Geometry {
 }
 
 pub(crate) fn cached_geometry(node: &UIElement, handle: isize) -> Geometry {
-    let flag = |property| match cached_value(node, property) {
-        Ok(Value::BOOL(value)) => Some(value),
-        _ => None,
-    };
     Geometry {
         bounds: node.get_cached_bounding_rectangle().ok().map(Into::into),
-        visible: if window_visible(handle) {
-            flag(UIA_IsOffscreenPropertyId).map(|value| !value)
-        } else {
-            Some(false)
-        },
-        selected: flag(UIA_SelectionItemIsSelectedPropertyId),
+        visible: cached_visible(node, handle),
+        selected: cached_flag(node, UIA_SelectionItemIsSelectedPropertyId),
+    }
+}
+
+fn cached_flag(node: &UIElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+    match cached_value(node, property) {
+        Ok(Value::BOOL(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn cached_visible(node: &UIElement, handle: isize) -> Option<bool> {
+    if window_visible(handle) {
+        cached_flag(node, UIA_IsOffscreenPropertyId).map(|offscreen| !offscreen)
+    } else {
+        Some(false)
     }
 }
 
@@ -229,6 +236,7 @@ const INDEX_PROPERTIES: &[UIProperty] = &[
     UIProperty::Name,
     UIProperty::AutomationId,
     UIProperty::ControlType,
+    UIProperty::IsOffscreen,
     UIProperty::RuntimeId,
 ];
 
@@ -316,7 +324,6 @@ impl Automation {
         let tracking = unsafe { raw.Clone() }.map_err(|error| error.to_string())?;
         for id in [
             UIA_BoundingRectanglePropertyId,
-            UIA_IsOffscreenPropertyId,
             UIA_SelectionItemIsSelectedPropertyId,
         ] {
             unsafe { tracking.AddProperty(id) }.map_err(|error| error.to_string())?;
@@ -399,7 +406,7 @@ fn cached_value(node: &UIElement, property: UIA_PROPERTY_ID) -> Result<Value, St
     value.get_value().map_err(ui_error)
 }
 
-pub(crate) fn read_core(node: &UIElement, row: &mut Element) -> Result<(), String> {
+pub(crate) fn read_core(node: &UIElement, row: &mut Element, handle: isize) -> Result<(), String> {
     row.name = match cached_value(node, UIA_NamePropertyId)? {
         Value::STRING(value) => Some(value),
         _ => None,
@@ -413,6 +420,11 @@ pub(crate) fn read_core(node: &UIElement, row: &mut Element) -> Result<(), Strin
             .ok()
             .map(|kind| format!("{kind:?}")),
         _ => None,
+    };
+    row.visibility = match cached_visible(node, handle) {
+        Some(true) => Visibility::OnScreen,
+        Some(false) => Visibility::OffScreen,
+        None => Visibility::Unknown,
     };
     Ok(())
 }

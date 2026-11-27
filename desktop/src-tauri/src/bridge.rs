@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
     Backend, Config, Diagnostics, Element, Freshness, FreshnessFilter, LiveReply, OverlayStyle,
     Picker, PickerMode, Request, Scope, SearchFilter, Session, Status, Target, TreeView,
-    WatchOptions, WatchStream,
+    Visibility, WatchOptions, WatchStream,
 };
 
 pub mod picker;
@@ -415,6 +415,7 @@ pub struct SearchOptions {
     types: Vec<String>,
     windows: Vec<u64>,
     freshness: Option<FreshnessFilter>,
+    visibility: Option<Visibility>,
     unavailable: Vec<u64>,
 }
 
@@ -426,6 +427,7 @@ impl SearchOptions {
             types: self.types.iter().map(String::as_str).collect(),
             windows: self.windows.clone(),
             freshness: self.freshness,
+            visibility: self.visibility,
             unavailable: &self.unavailable,
             ..SearchFilter::default()
         };
@@ -458,6 +460,7 @@ fn desktop_search_options_map_to_shared_filters() {
         "types": ["Button", "Edit"],
         "windows": [1, 2],
         "freshness": "unavailable",
+        "visibility": "off-screen",
         "unavailable": [9]
     }))
     .unwrap();
@@ -471,6 +474,7 @@ fn desktop_search_options_map_to_shared_filters() {
             types: vec!["Button", "Edit"],
             windows: vec![1, 2],
             freshness: Some(FreshnessFilter::Unavailable),
+            visibility: Some(Visibility::OffScreen),
             unavailable: &[9],
             ..SearchFilter::default()
         }

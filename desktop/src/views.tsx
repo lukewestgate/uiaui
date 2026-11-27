@@ -303,7 +303,7 @@ export function FiltersPopover({ filters, change, kinds, windows, reset, mode, s
         <option value="all">All states</option><option value="current">Current</option><option value="stale">Possibly stale</option><option value="unavailable">Unavailable</option>
       </select></label>
       <label>Visibility<select value={filters.visibility} onChange={event => change({ ...filters, visibility: event.target.value as Filters["visibility"] })}>
-        <option value="all">All</option><option value="visible">On-screen</option><option value="hidden">Off-screen</option><option value="unknown">Unknown</option>
+        <option value="all">All</option><option value="on-screen">On-screen</option><option value="off-screen">Off-screen</option><option value="unknown">Unknown</option>
       </select></label>
       <div className="filter-footer"><button onClick={reset}>Clear filters</button>
         <button onClick={event => { (event.currentTarget.closest("details") as HTMLDetailsElement).open = false; }}>Close</button></div>

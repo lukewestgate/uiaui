@@ -13,6 +13,7 @@ pub struct SearchFilter<'a> {
     pub types: Vec<&'a str>,
     pub windows: Vec<ElementId>,
     pub freshness: Option<FreshnessFilter>,
+    pub visibility: Option<Visibility>,
     pub unavailable: &'a [ElementId],
     pub exact: bool,
 }
@@ -26,6 +27,15 @@ pub enum FreshnessFilter {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Visibility {
+    OnScreen,
+    OffScreen,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Element {
@@ -35,6 +45,7 @@ pub struct Element {
     pub name: Option<String>,
     pub automation_id: Option<String>,
     pub control_type: Option<String>,
+    pub visibility: Visibility,
     pub discovered_at: SystemTime,
     pub validated_at: Option<SystemTime>,
 }
@@ -162,6 +173,9 @@ impl Index {
                         .to_lowercase(),
                 ))
                 || (!filter.windows.is_empty() && !filter.windows.contains(&row.window))
+                || filter
+                    .visibility
+                    .is_some_and(|expected| expected != row.visibility)
             {
                 continue;
             }
@@ -329,6 +343,7 @@ mod tests {
             name: Some(name.into()),
             automation_id: Some(automation_id.into()),
             control_type: None,
+            visibility: Visibility::Unknown,
             discovered_at: SystemTime::UNIX_EPOCH,
             validated_at: None,
         }
@@ -514,5 +529,38 @@ mod tests {
         assert_eq!(ids(unavailable.clone()), [3]);
         index.disconnect();
         assert_eq!(ids(unavailable), [2, 3]);
+    }
+
+    #[test]
+    fn visibility_keeps_unknown_distinct_from_off_screen() {
+        let index = Index::default();
+        index.publish([
+            Element {
+                visibility: Visibility::OnScreen,
+                ..row(1, None, "View", "")
+            },
+            Element {
+                visibility: Visibility::OffScreen,
+                ..row(2, None, "View", "")
+            },
+            row(3, None, "View", ""),
+            row(4, None, "Other", ""),
+        ]);
+        for (visibility, expected) in [
+            (Visibility::OnScreen, 1),
+            (Visibility::OffScreen, 2),
+            (Visibility::Unknown, 3),
+        ] {
+            let result = index.search_with(
+                "View",
+                SearchFilter {
+                    visibility: Some(visibility),
+                    exact: true,
+                    ..SearchFilter::default()
+                },
+            );
+            assert_eq!(result.total, 1);
+            assert_eq!(result.rows[0].0.id, expected);
+        }
     }
 }

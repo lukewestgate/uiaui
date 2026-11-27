@@ -1,7 +1,9 @@
 mod index;
 mod scheduler;
 
-pub use index::{Element, ElementId, Freshness, FreshnessFilter, Index, Results, SearchFilter};
+pub use index::{
+    Element, ElementId, Freshness, FreshnessFilter, Index, Results, SearchFilter, Visibility,
+};
 
 #[cfg(windows)]
 mod backend;

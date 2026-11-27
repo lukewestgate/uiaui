@@ -4,8 +4,8 @@ use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
 use crate::tracking::{Properties, WatchPin};
 use crate::{
-    Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter, WatchInfo,
-    WatchOptions, WatchStream,
+    Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter, Visibility,
+    WatchInfo, WatchOptions, WatchStream,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1087,7 +1087,7 @@ impl Attached {
                 .element(branch)
                 .map(|row| (*row).clone())
                 .unwrap_or_else(|| blank(branch, None, branch));
-            platform::read_core(&ui, &mut row)?;
+            platform::read_core(&ui, &mut row, root.handle)?;
             (
                 Node {
                     runtime: platform::cached_runtime(&ui),
@@ -1106,7 +1106,8 @@ impl Attached {
                 .build_updated_cache(&automation.cache)
                 .map_err(platform::ui_error)?;
             let mut row = previous.row.clone();
-            platform::read_core(&ui, &mut row)?;
+            let root = self.windows.get(&row.window).ok_or("The window closed.")?;
+            platform::read_core(&ui, &mut row, root.handle)?;
             (
                 Node {
                     runtime: previous.runtime.clone(),
@@ -1171,7 +1172,7 @@ impl Attached {
             let window = parent.row.window;
             let runtime = platform::cached_runtime(&ui);
             let mut row = blank(0, Some(parent_id), window);
-            platform::read_core(&ui, &mut row)?;
+            platform::read_core(&ui, &mut row, self.windows[&window].handle)?;
             processed += 1;
             let old = if scan.progressive {
                 None
@@ -1254,6 +1255,7 @@ impl Attached {
                     old.row.name != node.row.name
                         || old.row.automation_id != node.row.automation_id
                         || old.row.control_type != node.row.control_type
+                        || old.row.visibility != node.row.visibility
                 })
             });
         let rows = scan.staged.values().map(|node| node.row.clone()).collect();
@@ -1949,7 +1951,8 @@ impl Attached {
             .build_updated_cache(cache)
             .map_err(platform::ui_error)
             .and_then(|ui| {
-                platform::read_core(&ui, &mut row)?;
+                let root = self.windows.get(&row.window).ok_or("The window closed.")?;
+                platform::read_core(&ui, &mut row, root.handle)?;
                 if !node.runtime.is_empty() {
                     let cached = platform::cached_runtime(&ui);
                     let runtime = if cached.is_empty() {
@@ -1961,7 +1964,6 @@ impl Attached {
                         return Err("The element identity changed.".into());
                     }
                 }
-                let root = self.windows.get(&row.window).ok_or("The window closed.")?;
                 platform::check_window(self.session.target(), root.handle)?;
                 let root_ui = automation.root(root.handle)?;
                 if !automation
@@ -2000,6 +2002,7 @@ impl Attached {
             || row.name != indexed.name
             || row.automation_id != indexed.automation_id
             || row.control_type != indexed.control_type
+            || row.visibility != indexed.visibility
         {
             row.validated_at = Some(SystemTime::now());
             self.nodes.get_mut(&id).unwrap().row = row.clone();
@@ -2042,6 +2045,7 @@ fn blank(id: ElementId, parent: Option<ElementId>, window: ElementId) -> Element
         name: None,
         automation_id: None,
         control_type: None,
+        visibility: Visibility::Unknown,
         discovered_at: SystemTime::now(),
         validated_at: None,
     }

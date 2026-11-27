@@ -4,23 +4,21 @@ import { treeGuides, treeIndent, treeMinWidth } from "./tree-layout";
 
 function row(id: number, parent: number | null, name: string, control_type = "Button"): ElementRow {
   return { id, parent, window: 1, name, control_type, automation_id: null,
+    visibility: "unknown",
     discovered_at: { secs_since_epoch: 0, nanos_since_epoch: 0 }, validated_at: null };
 }
 
 describe("indexed inspector views", () => {
-  it("keeps ranked search results and distinguishes off-screen from unknown visibility", () => {
+  it("preserves the indexed ranking and skips IDs missing from the current snapshot", () => {
     const entries = new Map<number, Entry>([
       [1, [row(1, null, "Editor", "Window"), "Indexed"]],
       [2, [row(2, 1, "Save"), "Indexed"]],
       [3, [row(3, 1, "Cancel"), "Stale"]],
       [4, [row(4, 1, "Apply"), "Indexed"]],
     ]);
-    const visible = new Map([[2, true], [4, false]]);
     const ranking = [4, 2, 3, 1];
-    expect(arrangeRows(entries, ranking, "all", "relevance", visible).map(entry => entry[0].id)).toEqual(ranking);
-    expect(arrangeRows(entries, [4, 2, 3], "visible", "relevance", visible).map(entry => entry[0].id)).toEqual([2]);
-    expect(arrangeRows(entries, ranking, "hidden", "relevance", visible).map(entry => entry[0].id)).toEqual([4]);
-    expect(arrangeRows(entries, [3, 2, 4], "unknown", "name", visible).map(entry => entry[0].id)).toEqual([3]);
+    expect(arrangeRows(entries, ranking, "relevance").map(entry => entry[0].id)).toEqual(ranking);
+    expect(arrangeRows(entries, [3, 5, 2, 4], "name").map(entry => entry[0].id)).toEqual([4, 3, 2]);
   });
   it("projects only expanded branches without changing element identities", () => {
     const root: Entry = [row(1, null, "Editor", "Window"), "Indexed"];

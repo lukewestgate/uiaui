@@ -121,7 +121,11 @@ impl Subscription {
                 TreeScope::Subtree,
                 Some(&automation.events),
                 &handler,
-                &[UIProperty::Name, UIProperty::AutomationId],
+                &[
+                    UIProperty::Name,
+                    UIProperty::AutomationId,
+                    UIProperty::IsOffscreen,
+                ],
             ) {
                 Ok(()) => self.property = Some(handler),
                 Err(error) => {

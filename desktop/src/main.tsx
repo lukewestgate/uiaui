@@ -68,7 +68,6 @@ function App() {
   const [ranking, setRanking] = useState<{ search: IndexedSearch; ids: number[] } | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [property, setProperty] = useState("");
-  const [visibility, setVisibility] = useState(new Map<number, boolean>());
   const [unavailable, setUnavailable] = useState(new Set<number>());
   const [checked, setChecked] = useState(new Map<number, ElementRow>());
   const checkedRef = useRef(new Map<number, ElementRow>());
@@ -95,22 +94,19 @@ function App() {
     return branches;
   }, [entries, index]);
   const tree = useMemo(() => flattenTree(children, expanded), [children, expanded]);
-  const { field, types, windows: windowFilters, freshness, visibility: visibilityFilter } = filters;
+  const { field, types, windows: windowFilters, freshness, visibility } = filters;
   const searchUnavailable = freshness === "all" ? null : unavailable;
   const indexedSearch = useMemo<IndexedSearch | null>(() => {
     const text = query.trim();
-    if (!text && !types.length && !windowFilters.length && freshness === "all") return null;
+    if (!text && !types.length && !windowFilters.length && freshness === "all" && visibility === "all") return null;
     return { text, options: { field, types, windows: windowFilters,
       freshness: freshness === "all" ? null : freshness, exact: mode === "exact",
+      visibility: visibility === "all" ? null : visibility,
       unavailable: searchUnavailable ? [...searchUnavailable] : [] } };
-  }, [query, field, types, windowFilters, freshness, mode, searchUnavailable]);
-  const searching = indexedSearch !== null || visibilityFilter !== "all";
-  const results = useMemo(() => {
-    if (!searching) return [];
-    let ids: Iterable<number> = index.keys();
-    if (indexedSearch) ids = ranking?.search === indexedSearch ? ranking.ids : [];
-    return arrangeRows(index, ids, visibilityFilter, sort, visibility);
-  }, [index, indexedSearch, searching, ranking, visibilityFilter, sort, visibility]);
+  }, [query, field, types, windowFilters, freshness, visibility, mode, searchUnavailable]);
+  const searching = indexedSearch !== null;
+  const results = useMemo(() => indexedSearch && ranking?.search === indexedSearch
+    ? arrangeRows(index, ranking.ids, sort) : [], [index, indexedSearch, ranking, sort]);
   const kinds = useMemo(() => [...new Set(entries.map(([row]) => row.control_type ?? "Unknown"))].sort(), [entries]);
   const windows = (children.get(null) ?? []).map(entry => entry[0]);
   const selectedRow = selected == null ? null : index.get(selected)?.[0] ?? retained;
@@ -121,14 +117,13 @@ function App() {
   const resultRows = useMemo(() => results.map(entry => ({ entry, depth: 0, expanded: false, hasChildren: false })), [results]);
 
   const report = useCallback((error: unknown) => setNotice(String(error)), []);
-  const reportLiveState = useCallback((id: number, available?: boolean, visible?: boolean) => {
-    if (available !== undefined) setUnavailable(previous => {
+  const reportLiveState = useCallback((id: number, available: boolean) => {
+    setUnavailable(previous => {
       if (previous.has(id) === !available) return previous;
       const next = new Set(previous);
       if (available) next.delete(id); else next.add(id);
       return next;
     });
-    if (visible !== undefined) setVisibility(previous => previous.get(id) === visible ? previous : new Map(previous).set(id, visible));
   }, []);
   const { details: liveDetails, refresh: refreshDetails } = useLiveDetails(pulse?.session, selected,
     page === "inspector" && connected && prefs.showDetails, reportLiveState, report);
@@ -169,7 +164,7 @@ function App() {
     setPulse(next); setEntries([]); setRanking(null); setSelected(null); setRetained(null); setExpanded(new Set());
     setProperty(""); setReveal(null);
     setPickedElement(null);
-    setVisibility(new Map()); setUnavailable(new Set());
+    setUnavailable(new Set());
     setChecked(new Map()); setHighlightStatus({});
     setDiagnostics(null); setDiagnosticsError(""); setHiddenLogThrough(0); setContext(null);
     setFilters(previous => ({ ...previous, windows: [] }));

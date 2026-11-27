@@ -12,7 +12,7 @@ use std::time::Duration;
 use uiaui_core::{
     Backend, Config, Connection, Element, ElementId, Freshness, FreshnessFilter, LiveReply, Picker,
     PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target,
-    Timing, TreeView, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
+    Timing, TreeView, Visibility, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
@@ -42,6 +42,7 @@ status, st                        Show tree view, discovery settings, and covera
 diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
 Use --window ID with a root from children, or --freshness current|stale|unavailable.
+Use --visibility on-screen|off-screen|unknown to filter indexed visibility.
 Repeat --type or --window to match any listed value in that category.
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
 <command> > <file>                Write formatted output to a UTF-8 file
@@ -149,10 +150,25 @@ fn arguments<'a>(mut rest: &'a str, mode: ArgumentMode) -> Res<Arguments<'a>> {
                 });
                 continue;
             }
+            "--visibility" if args.filter.visibility.is_none() => {
+                let value = option_value(&mut rest, word)?;
+                args.filter.visibility = Some(match value.to_ascii_lowercase().as_str() {
+                    "on-screen" => Visibility::OnScreen,
+                    "off-screen" => Visibility::OffScreen,
+                    "unknown" => Visibility::Unknown,
+                    _ => {
+                        return Err(
+                            "Expected on-screen, off-screen, or unknown after --visibility.".into(),
+                        );
+                    }
+                });
+                continue;
+            }
             "--fields" if mode == ArgumentMode::Watch => &mut args.fields,
             "--interval" if mode == ArgumentMode::Watch => &mut args.interval,
             "--exact" => return Err("Duplicate option --exact.".into()),
             "--freshness" => return Err("Duplicate option --freshness.".into()),
+            "--visibility" => return Err("Duplicate option --visibility.".into()),
             option
                 if (option == "--hold" && mode == ArgumentMode::Highlight)
                     || (option == "--details" && mode == ArgumentMode::Inspect) =>
@@ -214,6 +230,7 @@ impl Arguments<'_> {
             || !self.filter.types.is_empty()
             || !self.filter.windows.is_empty()
             || self.filter.freshness.is_some()
+            || self.filter.visibility.is_some()
     }
 }
 
@@ -1448,6 +1465,7 @@ mod tests {
                 name: Some(name.into()),
                 automation_id: None,
                 control_type: Some(kind.into()),
+                visibility: Visibility::Unknown,
                 discovered_at: std::time::SystemTime::UNIX_EPOCH,
                 validated_at: None,
             })
@@ -1591,6 +1609,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_visibility_without_collapsing_off_screen_and_unknown() {
+        for (value, visibility) in [
+            ("on-screen", Visibility::OnScreen),
+            ("OFF-SCREEN", Visibility::OffScreen),
+            ("unknown", Visibility::Unknown),
+        ] {
+            let command = format!("search --visibility {value}");
+            let Ok(Some(Command::Search(_, filter))) = parse(&command) else {
+                panic!("Expected a search for {value}.");
+            };
+            assert_eq!(filter.visibility, Some(visibility));
+        }
+        assert!(parse("search --visibility").is_err());
+        assert!(parse("search --visibility hidden").is_err());
+        assert!(parse("search --visibility unknown --visibility off-screen").is_err());
+    }
+
+    #[test]
     fn parses_hold_and_explicit_clear() {
         assert_eq!(
             parse("h 17 --hold"),
@@ -1678,6 +1714,7 @@ mod tests {
                     name: Some(name.into()),
                     automation_id: automation_id.map(str::to_owned),
                     control_type: None,
+                    visibility: Visibility::Unknown,
                     discovered_at: std::time::SystemTime::UNIX_EPOCH,
                     validated_at: None,
                 }),

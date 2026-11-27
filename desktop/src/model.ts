@@ -4,11 +4,13 @@ export type Freshness = "Indexed" | "Stale";
 export type Scope = "process" | "window";
 export type SearchField = "both" | "name" | "aid";
 export type Sort = "relevance" | "name" | "aid" | "type";
+export type Visibility = "on-screen" | "off-screen" | "unknown";
 export type Timestamp = { secs_since_epoch: number; nanos_since_epoch: number };
 export type Duration = { secs: number; nanos: number };
 export type ElementRow = {
   id: number; parent: number | null; window: number; name: string | null;
   automation_id: string | null; control_type: string | null;
+  visibility: Visibility;
   discovered_at: Timestamp; validated_at: Timestamp | null;
 };
 export type Entry = [ElementRow, Freshness];
@@ -107,11 +109,12 @@ export function timestamp(value: Timestamp | null | undefined): string {
 export type Filters = {
   field: SearchField; types: string[]; windows: number[];
   freshness: "all" | "current" | "stale" | "unavailable";
-  visibility: "all" | "visible" | "hidden" | "unknown";
+  visibility: "all" | Visibility;
 };
 
 export type SearchOptions = Pick<Filters, "field" | "types" | "windows"> & {
   freshness: Exclude<Filters["freshness"], "all"> | null;
+  visibility: Visibility | null;
   exact: boolean;
   unavailable: number[];
 };
@@ -119,14 +122,11 @@ export type SearchOptions = Pick<Filters, "field" | "types" | "windows"> & {
 export const filtersFor = (field: SearchField): Filters =>
   ({ field, types: [], windows: [], freshness: "all", visibility: "all" });
 
-export function arrangeRows(entries: Map<number, Entry>, ranking: Iterable<number>, visibilityFilter: Filters["visibility"], sort: Sort,
-    visibility: Map<number, boolean>): Entry[] {
+export function arrangeRows(entries: Map<number, Entry>, ranking: readonly number[], sort: Sort): Entry[] {
   const rows: Entry[] = [];
   for (const id of ranking) {
     const entry = entries.get(id);
-    if (!entry) continue;
-    const visibilityValue = !visibility.has(id) ? "unknown" : visibility.get(id) ? "visible" : "hidden";
-    if (visibilityFilter === "all" || visibilityFilter === visibilityValue) rows.push(entry);
+    if (entry) rows.push(entry);
   }
   const value = (row: ElementRow) => sort === "name" ? label(row) : sort === "aid" ? row.automation_id : row.control_type;
   if (sort !== "relevance") rows.sort(([a], [b]) =>

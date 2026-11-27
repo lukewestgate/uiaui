@@ -8,7 +8,7 @@ type Details = Selection & { values?: WatchValues; updates: WatchUpdate[]; loadi
 const sameElement = (a: Selection | null, b: Selection | null) => a?.session === b?.session && a?.id === b?.id;
 
 export function useLiveDetails(session: number | undefined, id: number | null, enabled: boolean,
-  reportState: (id: number, available?: boolean, visible?: boolean) => void, report: (error: unknown) => void) {
+  reportState: (id: number, available: boolean) => void, report: (error: unknown) => void) {
   const [details, setDetails] = useState<Details | null>(null);
   const [revision, refresh] = useState(0);
   const desired = useRef<Selection | null>(null);
@@ -43,8 +43,7 @@ export function useLiveDetails(session: number | undefined, id: number | null, e
           active.current = { ...target, request: reply.request };
           if (desired.current !== target) continue;
           const { available, values } = reply.result.data;
-          const visible = values.Visible ?? (values.IsOffscreen === undefined ? undefined : String(values.IsOffscreen === "false"));
-          reportState(target.id, available, visible === undefined ? undefined : visible === "true");
+          reportState(target.id, available);
           const at = Date.now(), change = ++serial.current;
           setDetails(previous => {
             if (!sameElement(previous, target) || !previous) return previous;
@@ -90,9 +89,6 @@ export function useLiveDetails(session: number | undefined, id: number | null, e
       const at = Date.now(), change = ++serial.current;
       for (const item of update.changes) {
         if (item.field === "Availability") reportState(target.id, item.current === "available");
-        if ((item.field === "Visible" || item.field === "IsOffscreen") && item.current !== null) {
-          reportState(target.id, undefined, item.current === (item.field === "Visible" ? "true" : "false"));
-        }
       }
       setDetails(previous => {
         if (!sameElement(previous, target) || !previous) return previous;
