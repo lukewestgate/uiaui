@@ -93,6 +93,9 @@ kbd { font-size: .83em; border: 1px solid var(--stroke); border-radius: 4px; pad
 .picker { display: flex; flex-direction: column; width: min(100%, 1000px); overflow: hidden; }
 .picker-header, .picker-footer { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; }
 .picker-header { min-height: 72px; }
+.window-pick[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
+.picker-instructions { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 4px 12px; border-bottom: 1px solid var(--stroke); background: var(--panel); }
 .picker h1, .page-header h1 { font-size: 1.47em; line-height: 1.35; font-weight: 640; letter-spacing: -.01em; }
 .picker.panel { border-radius: 4px; }
 .picker-search { display: flex; align-items: center; gap: 10px; padding: 6px 20px 12px; }
@@ -131,15 +134,12 @@ svg { flex: none; }
   padding: 0 12px; gap: 8px; background: var(--panel); border-bottom: 1px solid var(--stroke); }
 .search-bar > :is(button, .search-field), .search-bar .filters > summary { height: var(--control-height); min-height: var(--control-height); }
 .search-bar > .search-field { background: var(--canvas); }
-.target-switch, .tracked-trigger, .follow-selection { display: inline-flex; align-items: center; gap: 7px; border-radius: 4px; white-space: nowrap; }
+.target-switch, .tracked-trigger { display: inline-flex; align-items: center; gap: 7px; border-radius: 4px; white-space: nowrap; }
 .target-switch { min-width: 0; max-width: 255px; padding: 0 8px; text-align: left; background: transparent; }
 .target-switch > svg, .tracked-trigger > svg { color: var(--quiet); }
 .target-scope { max-width: 105px; font-size: .87em; color: var(--quiet); }
 .tracked-trigger { padding: 0 7px; border-color: transparent; background: transparent; font-size: .87em; }
-.follow-selection { padding: 0 7px; background: transparent; font-size: .87em; }
-.follow-selection[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
-.follow-selection-state { color: var(--quiet); }
-.follow-selection[aria-pressed="true"] .follow-selection-state { color: var(--accent); }
+.toolbar-toggle[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
 .tracking-count { font: inherit; font-variant-numeric: tabular-nums; color: var(--quiet); }
 .toolbar-divider { width: 1px; height: 24px; background: var(--stroke); }
 .menu-content { box-shadow: 0 2px 8px #0005; }

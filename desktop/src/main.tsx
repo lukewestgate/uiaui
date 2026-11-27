@@ -5,7 +5,7 @@ import { availableMonitors, getCurrentWindow, PhysicalPosition, PhysicalSize } f
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, arrangeRows, defaults, filtersFor, flattenTree, label, timestamp,
   type Diagnostic, type ElementRow, type Entry, type Filters, type LiveAction,
-  type Preferences, type Pulse, type Scope, type Target } from "./model";
+  type PickerEvent, type PickerMode, type Preferences, type Pulse, type Scope, type Target } from "./model";
 import { ActionButton, Badge, DetailPanel, DiagnosticsPage, ElementPanelMenu, FiltersPopover, FreshnessMark, Menubar,
   SettingsPage, TargetPicker, TargetSwitcher, HighlightsMenu, TreeItem, VirtualRows, sortOptions, type Actions } from "./views";
 import { Icon } from "./icons";
@@ -42,6 +42,11 @@ function App() {
   const [targetsLoading, setTargetsLoading] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const attachPending = useRef(false);
+  const [windowPicking, setWindowPicking] = useState(false);
+  const [pickedElement, setPickedElement] = useState<Extract<PickerEvent, { kind: "element" }> | null>(null);
+  const pickerConfig = useRef(Promise.resolve());
+  const acceptTargetRef = useRef(acceptTarget);
+  acceptTargetRef.current = acceptTarget;
   const [targetsError, setTargetsError] = useState("");
   const [notice, setNotice] = useState("");
   const [dialog, setDialog] = useState<Prompt | null>(null);
@@ -149,6 +154,7 @@ function App() {
     checkedRef.current = new Map(); hoverId.current = null;
     setPulse(next); setEntries([]); setRanking([]); setSelected(null); setRetained(null); setExpanded(new Set());
     setProperty(""); setReveal(null);
+    setPickedElement(null);
     setVisibility(new Map()); setUnavailable(new Set());
     setChecked(new Map()); setHighlightStatus({});
     setDiagnostics(null); setDiagnosticsError(""); setHiddenLogThrough(0); setContext(null);
@@ -213,6 +219,28 @@ function App() {
     keep(listen<[number, Record<string, string>] | null>("highlight-status", event => {
       if (event.payload?.[0] === session.current) setHighlightStatus(event.payload[1]);
     }));
+    keep(listen<PickerEvent>("picker-result", ({ payload }) => {
+      switch (payload.kind) {
+        case "window":
+          if (session.current === null || payload.pulse.session > session.current) {
+            acceptTargetRef.current(payload.target, payload.pulse);
+          }
+          break;
+        case "windowError":
+          setWindowPicking(false);
+          report(payload.message);
+          break;
+        case "cancelled":
+          setWindowPicking(false);
+          break;
+        case "element":
+          if (payload.session === session.current) setPickedElement(payload);
+          break;
+        case "elementError":
+          if (payload.session === session.current) report(payload.message);
+          break;
+      }
+    }));
     const appWindow = getCurrentWindow();
     async function start() {
       const loaded = await api.preferences();
@@ -247,6 +275,26 @@ function App() {
 
   const sessionId = pulse?.session;
   const revision = pulse?.revision;
+  const canPick = (page === "targets" || page === "inspector") && !dialog && !attaching;
+  const pickerMode: PickerMode = !canPick ? "off" : windowPicking ? "windows"
+    : page === "inspector" && connected && prefs.elementPicking ? "elements" : "off";
+  useEffect(() => {
+    if (!canPick) setWindowPicking(false);
+  }, [canPick]);
+  useEffect(() => {
+    let current = true;
+    pickerConfig.current = pickerConfig.current.then(async () => {
+      if (!current) return;
+      try { await api.configurePicker(pickerMode, sessionId); }
+      catch (error) {
+        if (current) {
+          setWindowPicking(false);
+          report(error);
+        }
+      }
+    });
+    return () => { current = false; };
+  }, [pickerMode, sessionId, report]);
   useEffect(() => {
     if (sessionId === undefined) return;
     let active = true;
@@ -291,8 +339,15 @@ function App() {
 
   useEffect(() => { document.documentElement.dataset.theme = prefs.theme; }, [prefs.theme]);
 
-  function openTargets() { setPage("targets"); setNotice(""); void reloadTargets(); }
-  function showWorkspace() { setPage(session.current === null ? "targets" : "inspector"); }
+  function openTargets() { setWindowPicking(false); setPage("targets"); setNotice(""); void reloadTargets(); }
+  function showWorkspace() { setWindowPicking(false); setPage(session.current === null ? "targets" : "inspector"); }
+
+  function acceptTarget(selectedTarget: Target, result: Pulse) {
+    clearSessionState(result); setTarget(selectedTarget); setQuery("");
+    setMode(preferences.current.matchMode); setFilters(filtersFor(preferences.current.searchField)); setSort(preferences.current.sort);
+    if (preferences.current.restoreTargetPicker) changePrefs({ targetQuery, targetScope });
+    setWindowPicking(false); setNotice(""); setPage("inspector");
+  }
 
   async function connect(key: string): Promise<boolean> {
     const selectedTarget = targets.find(item => item.key === key);
@@ -303,10 +358,7 @@ function App() {
     try {
       const result = await api.attach(key);
       if (targetSwitch.current !== version) return false;
-      clearSessionState(result); setTarget(selectedTarget); setQuery("");
-      setMode(preferences.current.matchMode); setFilters(filtersFor(preferences.current.searchField)); setSort(preferences.current.sort);
-      if (preferences.current.restoreTargetPicker) changePrefs({ targetQuery, targetScope });
-      setNotice(""); setPage("inspector");
+      acceptTarget(selectedTarget, result);
       return true;
     } catch (error) {
       if (targetSwitch.current === version) setTargetsError(String(error));
@@ -369,6 +421,26 @@ function App() {
     setReveal(previous => ({ id, request: (previous?.request ?? 0) + 1 }));
   }
 
+  useEffect(() => {
+    if (!pickedElement) return;
+    if (pickedElement.session !== sessionId || pickerMode !== "elements") {
+      setPickedElement(null);
+    } else if (index.has(pickedElement.id)) {
+      setPickedElement(null);
+      setNotice("");
+      revealElement(pickedElement.id);
+    }
+  }, [pickedElement, pickerMode, sessionId, index]);
+
+  useEffect(() => {
+    if (!pickedElement) return;
+    const timeout = window.setTimeout(() => {
+      setPickedElement(null);
+      report("The picked element is no longer available in the tree.");
+    }, 2000);
+    return () => window.clearTimeout(timeout);
+  }, [pickedElement, report]);
+
   function clearSearch() {
     setQuery(""); setMode("fuzzy"); setFilters(filtersFor("both"));
   }
@@ -408,12 +480,14 @@ function App() {
     branch: { label: "Refresh Selected Branch", disabled: !actionReady, run: () => { if (selectedId.current != null) void operate({ kind: "refresh", id: selectedId.current }); } },
     pause: { label: prefs.background ? "Pause Background Discovery" : "Resume Background Discovery", checked: !prefs.background, run: () => changePrefs({ background: !prefs.background }) },
     followSelection: { label: "Follow selection", checked: prefs.highlightSelection, run: () => changePrefs({ highlightSelection: !preferences.current.highlightSelection }) },
+    pickElements: { label: "Pick elements", key: `Hold ${prefs.pickerKey.label}`, checked: prefs.elementPicking,
+      disabled: !connected, run: () => changePrefs({ elementPicking: !preferences.current.elementPicking }) },
     highlight: { label: "Toggle Checked Highlight", key: "Ctrl+H", disabled: !actionReady,
       checked: selected !== null && checked.has(selected), run: () => { if (selectedId.current != null) toggleHighlight(selectedId.current); } },
     clearHighlight: { label: "Clear Checked Highlights", disabled: !checked.size, run: clearHighlight },
     inspect: { label: "Refresh Selected Item", disabled: !actionReady, run: refreshDetails },
     reveal: { label: "Reveal in Tree", disabled: selected == null, run: () => revealElement(selectedId.current) },
-    shortcuts: { label: "Keyboard Shortcuts", run: () => setDialog({ title: "Keyboard shortcuts", body: "Ctrl+O Choose target · Ctrl+F Search · Ctrl+H Highlight · F5 Refresh · Ctrl+, Settings. Use the arrow keys to navigate results and expand tree branches." }) },
+    shortcuts: { label: "Keyboard Shortcuts", run: () => setDialog({ title: "Keyboard shortcuts", body: `Ctrl+O Choose target · Ctrl+F Search · Ctrl+H Highlight · F5 Refresh · Ctrl+, Settings. Turn on Pick elements, then hold ${prefs.pickerKey.label} and click an element in the target window to reveal it in the tree. Use the arrow keys to navigate results and expand tree branches.` }) },
     about: { label: "About", run: () => setDialog({ title: "UIA Inspector", body: "Version 0.1.0. Search and inspect the Windows UI Automation tree of a running application." }) },
   };
   const actionsRef = useRef(actions);
@@ -432,6 +506,7 @@ function App() {
         if (!entry.disabled) entry.run();
       }
       if (key === "escape") {
+        setWindowPicking(false);
         setContext(null);
         const filters = document.querySelector<HTMLDetailsElement>(".filters[open]");
         if (filters) { filters.open = false; filters.querySelector("summary")?.focus(); }
@@ -464,14 +539,25 @@ function App() {
   const pendingLabel = connected && (state?.partial || state?.pending) ? `${state.partial ? "Indexing" : "Refreshing"} · ${state.pending} pending` : undefined;
   const highlightItems = Array.from(checked, ([id, row]) => ({ key: String(id), name: label(index.get(id)?.[0] ?? row),
     description: !connected || !index.has(id) ? "Unavailable" : highlightStatus[id] }));
+  const pickWindow = {
+    label: "Pick window on screen",
+    disabled: !canPick,
+    checked: windowPicking,
+    run: () => { setNotice(""); setWindowPicking(previous => !previous); },
+  };
   return <div className="app" data-theme={prefs.theme} data-motion={prefs.reduceMotion ? "reduced" : "system"}
     style={{ "--text-scale": prefs.textScale / 100 } as CSSProperties}>
     <Menubar actions={actions}/>
+    {pickerMode === "windows" && <div className="picker-instructions">
+      <span role="status">Click a window to attach. <kbd>Esc</kbd> cancels.</span>
+      <button type="button" className="text-button" onClick={() => setWindowPicking(false)}>Cancel</button>
+    </div>}
     {notice && <div className="notice" role="status"><span>{notice}</span><button aria-label="Dismiss" className="icon-button" onClick={() => setNotice("")}><Icon name="close"/></button></div>}
     {page === "targets" && <TargetPicker targets={targets} query={targetQuery} onQuery={setTargetQuery}
       choice={choice} onChoice={setChoice} selectedScope={targetScope} onScope={setTargetScope}
       loading={targetsLoading || attaching} error={targetsError} refresh={() => void reloadTargets()} connect={key => void connect(key)}
-      cancel={target ? showWorkspace : undefined}/>}
+      cancel={target ? showWorkspace : undefined}
+      pickWindow={<ActionButton className="window-pick with-icon" action={pickWindow}><Icon name="target"/>Pick window</ActionButton>}/>}
     {page === "settings" && <SettingsPage value={prefs} change={changePrefs} close={showWorkspace} saveError={saveError} retry={flushPreferences}
       reset={() => setDialog({ title: "Restore default settings?", body: "This restores the default appearance, layout, and inspection settings.", confirm: "Restore defaults", run: () => changePrefs(defaults) })}/>}
     {page === "diagnostics" && <DiagnosticsPage data={visibleEvents} status={state ?? null} target={target} treeView={prefs.treeView}
@@ -481,7 +567,8 @@ function App() {
     {page === "inspector" && <main className="inspector">
       <header className="search-bar">
         <TargetSwitcher targets={targets} target={target} loading={targetsLoading || attaching} error={targetsError}
-          refresh={() => void reloadTargets()} attach={connect} chooseWindow={actions.choose.run}/>
+          refresh={() => void reloadTargets()} attach={connect} chooseWindow={actions.choose.run}
+          pickWindow={{ ...pickWindow, label: windowPicking ? "Cancel window picking" : pickWindow.label }}/>
         <div className="search-field"><Icon name="search"/><input ref={searchInput} aria-label="Search Name or AutomationId"
           placeholder="Search Name or AutomationId" value={query} onChange={event => { setReveal(null); setQuery(event.target.value); }}
           onKeyDown={event => { if (event.key === "Escape") clearSearch(); }}/>
@@ -491,8 +578,8 @@ function App() {
           mode={mode} setMode={setMode} reset={() => { setFilters(filtersFor("both")); setMode("fuzzy"); }}/>
         <ActionButton action={actions.refresh} className="icon-button"><Icon name="refresh"/></ActionButton>
         <span className="toolbar-divider"/>
-        <ActionButton action={actions.followSelection} className="follow-selection"><Icon name="eye"/><span>Follow selection</span>
-          <span className="follow-selection-state" aria-hidden>{prefs.highlightSelection ? "On" : "Off"}</span></ActionButton>
+        <ActionButton action={actions.followSelection} className="icon-button toolbar-toggle"><Icon name="eye"/></ActionButton>
+        <ActionButton action={actions.pickElements} className="icon-button toolbar-toggle"><Icon name="pickElement"/></ActionButton>
         <HighlightsMenu items={highlightItems} onRemove={item => toggleHighlight(Number(item))} clear={actions.clearHighlight}/>
         <ActionButton action={actions.details} className="icon-button"><Icon name="panel"/></ActionButton>
       </header>

@@ -33,9 +33,19 @@ export type Diagnostic = {
   scan_step: { last: Duration; count: number }; search: { last: Duration; count: number };
 };
 export type WindowGeometry = { x: number; y: number; width: number; height: number };
+export type PickerKey = { code: number; label: string };
+export type PickerMode = "off" | "elements" | "windows";
+export type PickerEvent =
+  | { kind: "element"; session: number; id: number }
+  | { kind: "elementError"; session: number; message: string }
+  | { kind: "window"; pulse: Pulse; target: Target }
+  | { kind: "windowError"; message: string }
+  | { kind: "cancelled" };
 export type Preferences = {
   treeView: "raw" | "control"; background: boolean; events: boolean; reconcileMin: number; reconcileMax: number;
   highlightColor: string; highlightThickness: number; highlightLabels: boolean; highlightSelection: boolean;
+  elementPicking: boolean;
+  pickerKey: PickerKey;
   restoreWindow: boolean; restorePanels: boolean; confirmDisconnect: boolean; restoreTargetPicker: boolean;
   targetQuery: string; targetScope: Scope; matchMode: "fuzzy" | "exact"; searchField: SearchField; sort: Sort;
   fullIds: boolean; theme: "dark" | "light" | "system"; textScale: number; reduceMotion: boolean;
@@ -44,6 +54,8 @@ export type Preferences = {
 export const defaults: Preferences = {
   treeView: "raw", background: true, events: true, reconcileMin: 10, reconcileMax: 120,
   highlightColor: "#ffea40", highlightThickness: 3, highlightLabels: false, highlightSelection: true,
+  elementPicking: false,
+  pickerKey: { code: 17, label: "Ctrl" },
   restoreWindow: true, restorePanels: true, confirmDisconnect: true, restoreTargetPicker: false,
   targetQuery: "", targetScope: "process", matchMode: "fuzzy", searchField: "both", sort: "relevance",
   fullIds: false, theme: "dark", textScale: 100, reduceMotion: false,
@@ -65,6 +77,7 @@ export const api = {
   targets: () => invoke<Target[]>("targets"),
   attach: (key: string) => invoke<Pulse>("attach", { key }),
   detach: () => invoke<void>("detach"),
+  configurePicker: (mode: PickerMode, session?: number) => invoke<void>("configure_picker", { mode, session }),
   snapshot: (session: number) => invoke<Snapshot>("snapshot", { session }),
   search: (session: number, text: string, field: SearchField, exact: boolean) =>
     invoke<{ session: number; ids: number[] }>("search", { session, text, field, exact }),

@@ -1,3 +1,4 @@
+use crate::picker::{PickerHit, PickerPoint};
 use crate::platform::overlay::{self, Mark, Overlay, OverlayStyle, Selection};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
@@ -213,6 +214,7 @@ enum Command {
     Detach,
     Configure(Config),
     Selection(u64),
+    Pick(u64, PickerPoint, bool, mpsc::Sender<Res<Option<PickerHit>>>),
     Live(u64, Operation, mpsc::Sender<Res<LiveReply>>),
     Shutdown,
 }
@@ -270,6 +272,21 @@ impl Backend {
         self.overlay.set_style(style);
     }
 
+    pub fn picker_preview(&self, bounds: Option<Bounds>) {
+        self.overlay.picker_preview(bounds);
+    }
+
+    pub fn pick_element(
+        &self,
+        session: u64,
+        point: PickerPoint,
+        refresh: bool,
+    ) -> Res<mpsc::Receiver<Res<Option<PickerHit>>>> {
+        let (sender, receiver) = mpsc::channel();
+        self.send(Command::Pick(session, point, refresh, sender))?;
+        Ok(receiver)
+    }
+
     pub fn attach(&mut self, target: Target) -> Res<Session> {
         let session = Session(Arc::new(SessionData {
             id: self.next_request.fetch_add(1, Ordering::Relaxed),
@@ -294,12 +311,14 @@ impl Backend {
             old.close(Connection::Detached, None);
         }
         self.overlay.clear();
+        self.picker_preview(None);
         self.session = Some(session.clone());
         Ok(session)
     }
 
     pub fn detach(&mut self) -> Res<()> {
         self.overlay.clear();
+        self.picker_preview(None);
         if let Some(old) = self.session.take() {
             old.close(Connection::Detached, None);
         }
@@ -593,6 +612,21 @@ fn handle(
             {
                 attached.update_selection(automation, selection);
             }
+        }
+        Command::Pick(session, point, refresh, sender) => {
+            let result = match (automation, active.as_mut()) {
+                (Ok(automation), Some(attached))
+                    if attached.session.id() == session
+                        && !matches!(
+                            attached.session.status().connection,
+                            Connection::Unavailable | Connection::Detached
+                        ) =>
+                {
+                    attached.pick_element(automation, point, refresh)
+                }
+                _ => Ok(None),
+            };
+            let _ = sender.send(result);
         }
         Command::Live(id, operation, sender) => {
             let result = match (automation, active.as_mut().filter(|a| a.session.id() == id)) {
@@ -1269,6 +1303,109 @@ impl Attached {
                 Ok(LiveReply::RefreshQueued)
             }
         }
+    }
+
+    fn pick_element(
+        &mut self,
+        automation: &Automation,
+        point: PickerPoint,
+        refresh: bool,
+    ) -> Res<Option<PickerHit>> {
+        let now = Instant::now();
+        let root_for_point = |roots: &BTreeMap<ElementId, Root>| {
+            roots
+                .iter()
+                .find_map(|(&id, root)| (root.handle == point.window).then_some(id))
+        };
+        if refresh {
+            platform::check_window(self.session.target(), point.window)?;
+            if root_for_point(&self.windows).is_none() {
+                self.topology(now)?;
+            }
+        }
+        let Some(window) = root_for_point(&self.windows) else {
+            return Ok(None);
+        };
+        let walker = automation.walker(self.config.tree_view);
+        let raw = automation
+            .client
+            .element_from_point_build_cache(point.point.into(), &automation.tracking_cache)
+            .map_err(platform::ui_error)?;
+        let mut element = match self.config.tree_view {
+            TreeView::Raw => raw,
+            TreeView::Control => walker
+                .normalize_build_cache(&raw, &automation.tracking_cache)
+                .map_err(platform::ui_error)?,
+        };
+        let bounds = outline_bounds(&platform::cached_geometry(&element, point.window)).ok();
+        let runtime_id = platform::cached_runtime(&element);
+        let unindexed_root = (!self.nodes.contains_key(&window))
+            .then(|| automation.root(point.window).ok())
+            .flatten();
+        for depth in 0..128 {
+            let runtime = if depth == 0 {
+                runtime_id.clone()
+            } else {
+                platform::cached_runtime(&element)
+            };
+            let id = self.event_ids.get(&(window, runtime)).and_then(|ids| {
+                ids.iter().copied().find(|id| {
+                    automation
+                        .client
+                        .compare_elements(&self.nodes[id].ui, &element)
+                        .unwrap_or(false)
+                })
+            });
+            if let Some(id) = id {
+                if depth == 0 {
+                    return Ok(Some(PickerHit {
+                        id: Some(id),
+                        bounds,
+                        runtime_id,
+                    }));
+                }
+                if refresh {
+                    self.schedule_pick_refresh(id, now);
+                }
+                return Ok(Some(PickerHit {
+                    id: None,
+                    bounds,
+                    runtime_id,
+                }));
+            }
+            if let Some(root) = &unindexed_root
+                && automation
+                    .client
+                    .compare_elements(root, &element)
+                    .unwrap_or(false)
+            {
+                if refresh {
+                    self.schedule_pick_refresh(window, now);
+                }
+                return Ok(Some(PickerHit {
+                    id: None,
+                    bounds,
+                    runtime_id,
+                }));
+            }
+            let Ok(parent) = walker.get_parent_build_cache(&element, &automation.cache) else {
+                break;
+            };
+            element = parent;
+        }
+        Ok(None)
+    }
+
+    fn schedule_pick_refresh(&mut self, id: ElementId, now: Instant) {
+        // Resume a covering scan even when background discovery is paused.
+        let branch = self
+            .scans
+            .keys()
+            .copied()
+            .find(|&branch| self.contains(branch, id))
+            .unwrap_or(id);
+        self.jobs.schedule(branch, Priority::Explicit, now);
+        self.update_status();
     }
 
     fn highlight(

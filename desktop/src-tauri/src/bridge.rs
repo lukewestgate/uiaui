@@ -5,11 +5,39 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
-    Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, Request, Scope,
-    SearchFilter, Session, Status, Target, TreeView, WatchOptions, WatchStream,
+    Backend, Config, Diagnostics, Element, Freshness, LiveReply, OverlayStyle, PickerInput,
+    PickerMode, Request, Scope, SearchFilter, Session, Status, Target, TreeView, WatchOptions,
+    WatchStream,
 };
 
+pub mod picker;
+
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct PickerKey {
+    code: u8,
+    label: String,
+}
+
+impl Default for PickerKey {
+    fn default() -> Self {
+        Self {
+            code: 17,
+            label: "Ctrl".into(),
+        }
+    }
+}
+
+impl PickerKey {
+    fn valid(&self) -> bool {
+        matches!(self.code, 8..=254)
+            && self.code != 27
+            && !self.label.trim().is_empty()
+            && self.label.chars().count() <= 32
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -23,6 +51,8 @@ pub struct Preferences {
     highlight_thickness: u8,
     highlight_labels: bool,
     highlight_selection: bool,
+    element_picking: bool,
+    picker_key: PickerKey,
     restore_window: bool,
     restore_panels: bool,
     confirm_disconnect: bool,
@@ -63,6 +93,8 @@ impl Default for Preferences {
             highlight_thickness: 3,
             highlight_labels: false,
             highlight_selection: true,
+            element_picking: false,
+            picker_key: PickerKey::default(),
             restore_window: true,
             restore_panels: true,
             confirm_disconnect: true,
@@ -121,6 +153,7 @@ pub struct Desktop {
     catalog: Mutex<Catalog>,
     preferences: Mutex<Preferences>,
     watch_streams: Mutex<BTreeMap<u64, WatchRelay>>,
+    picker: Result<PickerInput>,
     path: PathBuf,
 }
 
@@ -155,13 +188,25 @@ impl Desktop {
             }
         };
         backend.overlay_style(preferences.overlay().unwrap_or_default());
+        if !preferences.picker_key.valid() {
+            preferences.picker_key = PickerKey::default();
+        }
+        let picker = PickerInput::start(preferences.picker_key.code);
         Ok(Self {
             backend: Mutex::new(backend),
             catalog: Mutex::new(Catalog::default()),
             preferences: Mutex::new(preferences),
             watch_streams: Mutex::new(BTreeMap::new()),
+            picker,
             path,
         })
+    }
+
+    fn stop_picker(&self, backend: &Backend) {
+        if let Ok(picker) = &self.picker {
+            picker.set_mode(PickerMode::Off);
+        }
+        backend.picker_preview(None);
     }
 
     fn session(&self, expected: u64) -> Result<Session> {
@@ -248,7 +293,7 @@ pub fn start_events(app: AppHandle) {
     });
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct TargetRow {
     key: String,
     pid: u32,
@@ -302,6 +347,7 @@ pub fn attach(state: State<Desktop>, key: String) -> Result<Pulse> {
         .ok_or("The target is unavailable.")?;
     let mut backend = state.backend.lock().unwrap();
     backend.validate_target(&target)?;
+    state.stop_picker(&backend);
     backend.attach(target).map(|session| pulse_for(&session))
 }
 
@@ -325,7 +371,9 @@ pub fn set_highlights(
 
 #[tauri::command]
 pub fn detach(state: State<Desktop>) -> Result<()> {
-    state.backend.lock().unwrap().detach()
+    let mut backend = state.backend.lock().unwrap();
+    state.stop_picker(&backend);
+    backend.detach()
 }
 
 #[derive(Serialize)]
@@ -523,6 +571,9 @@ pub fn preferences(state: State<Desktop>) -> Preferences {
 #[tauri::command]
 pub fn save_preferences(state: State<Desktop>, value: Preferences) -> Result<Option<Pulse>> {
     let overlay = value.overlay()?;
+    if !value.picker_key.valid() {
+        return Err("Choose a valid picker key. Escape is reserved for cancelling.".into());
+    }
     let path = &state.path;
     let directory = path.parent().ok_or("Settings directory is unavailable.")?;
     let mut preferences = state.preferences.lock().unwrap();
@@ -545,8 +596,12 @@ pub fn save_preferences(state: State<Desktop>, value: Preferences) -> Result<Opt
     std::fs::rename(temporary, path).map_err(|e| e.to_string())?;
     backend.configure(config)?;
     backend.overlay_style(overlay);
+    if let Ok(picker) = &state.picker {
+        picker.set_key(value.picker_key.code);
+    }
     *preferences = value;
     if rebuild && let Some(target) = backend.session().map(|session| session.target().clone()) {
+        state.stop_picker(&backend);
         return backend
             .attach(target)
             .map(|session| Some(pulse_for(&session)));

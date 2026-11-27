@@ -46,6 +46,7 @@ pub(crate) struct Overlay {
     sender: mpsc::Sender<Draw>,
     style: Arc<Mutex<OverlayStyle>>,
     selection: Arc<Mutex<Selection>>,
+    picker: Arc<Mutex<Option<RECT>>>,
 }
 
 struct Draw {
@@ -93,20 +94,35 @@ impl Overlay {
         let live_style = style.clone();
         let selection = Arc::new(Mutex::new(Selection::default()));
         let live_selection = selection.clone();
+        let picker = Arc::new(Mutex::new(None));
+        let live_picker = picker.clone();
         thread::Builder::new()
             .name("uia-highlight".into())
-            .spawn(move || run(receiver, &live_generation, &live_style, &live_selection))
+            .spawn(move || {
+                run(
+                    receiver,
+                    &live_generation,
+                    &live_style,
+                    &live_selection,
+                    &live_picker,
+                )
+            })
             .map_err(|error| format!("Starting highlight thread: {error}"))?;
         Ok(Self {
             generation,
             sender,
             style,
             selection,
+            picker,
         })
     }
 
     pub fn set_style(&self, style: OverlayStyle) {
         *self.style.lock().unwrap() = style;
+    }
+
+    pub fn picker_preview(&self, bounds: Option<RECT>) {
+        *self.picker.lock().unwrap() = bounds.filter(|rect| valid(*rect));
     }
 
     pub fn clear(&self) -> u64 {
@@ -208,13 +224,46 @@ fn run(
     generation: &AtomicU64,
     style: &Mutex<OverlayStyle>,
     selection: &Mutex<Selection>,
+    picker: &Mutex<Option<RECT>>,
 ) {
     let renderer = Renderer::new();
     let mut windows = BTreeMap::<isize, Window>::new();
     let mut active: Option<Frame> = None;
     let mut next_layout_check = Instant::now();
     let mut system_reduced = system_reduced_motion();
+    let mut picker_windows = BTreeMap::new();
+    let mut picker_frame = None;
+    let mut picker_layout_check = Instant::now();
     loop {
+        let preview = *picker.lock().unwrap();
+        if preview.is_none() {
+            picker_windows.clear();
+            picker_frame = None;
+        } else if let (Ok(renderer), Some(bounds)) = (&renderer, preview) {
+            let now = Instant::now();
+            let mut style = effective_style(style, system_reduced);
+            style.labels = false;
+            if picker_frame != Some((bounds, style)) || now >= picker_layout_check {
+                picker_layout_check = now + Duration::from_millis(250);
+                let marks = [PaintMark {
+                    id: 0,
+                    bounds,
+                    rgb: [143, 206, 255],
+                    dashed: true,
+                    inner_hover: false,
+                    interactive: true,
+                }];
+                if let Ok(monitors) = monitors() {
+                    if renderer
+                        .draw(&marks, &monitors, &mut picker_windows, style)
+                        .is_err()
+                    {
+                        picker_windows.clear();
+                    }
+                    picker_frame = Some((bounds, style));
+                }
+            }
+        }
         if active.as_ref().is_some_and(|frame| {
             frame.generation != generation.load(Ordering::Relaxed)
                 || frame.expires.is_some_and(|until| Instant::now() >= until)

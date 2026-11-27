@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type Preferences, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchUpdate, type WatchValues } from "./model";
+import { defaults, label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type PickerKey, type Preferences, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchUpdate, type WatchValues } from "./model";
 import { Icon, TypeIcon } from "./icons";
 import { treeGuides, treeIndent } from "./tree-layout";
 
@@ -47,9 +47,9 @@ export function ActionButton({ action, children, className = "" }: {
   </button>;
 }
 
-export function TargetSwitcher({ targets, target, loading, error, refresh, attach, chooseWindow }: {
+export function TargetSwitcher({ targets, target, loading, error, refresh, attach, chooseWindow, pickWindow }: {
   targets: Target[]; target: Target | null; loading: boolean; error: string; refresh: () => void;
-  attach: (key: string) => Promise<boolean>; chooseWindow: () => void;
+  attach: (key: string) => Promise<boolean>; chooseWindow: () => void; pickWindow: Action;
 }) {
   const [open, setOpen] = useState(false);
   const apps = useMemo(() => targets.filter(item => item.scope === "process").sort((a, b) => a.name.localeCompare(b.name)), [targets]);
@@ -68,6 +68,9 @@ export function TargetSwitcher({ targets, target, loading, error, refresh, attac
         event.preventDefault(); void attach(item.key).then(success => { if (success) setOpen(false); });
       }}><Icon name="app"/><span className="menu-identity"><strong className="truncate">{item.name}</strong><span className="quiet">PID {item.pid}</span></span>{item.pid === target?.pid && <span aria-label="Current application"><Icon name="check"/></span>}</Menu.Item>)}</div>
       <Menu.Separator className="menu-rule"/>
+      <Menu.Item className="menu-item" disabled={pickWindow.disabled} onSelect={pickWindow.run}>
+        <span className="menu-label"><Icon name="target"/>{pickWindow.label}</span>
+      </Menu.Item>
       <Menu.Item className="menu-item" onSelect={chooseWindow}><span className="menu-label"><Icon name="app"/>Choose a window…</span></Menu.Item>
     </Menu.Content></Menu.Portal>
   </Menu.Root>;
@@ -89,10 +92,11 @@ export function HighlightsMenu({ items, onRemove, clear }: {
 }
 
 export function TargetPicker({ targets, query, onQuery, choice, onChoice, selectedScope, onScope,
-  loading, error, refresh, connect, cancel }: {
+  loading, error, refresh, connect, cancel, pickWindow }: {
   targets: Target[]; query: string; onQuery: (value: string) => void; choice: string | null;
   onChoice: (key: string) => void; selectedScope: Scope; onScope: (scope: Scope) => void;
   loading: boolean; error: string; refresh: () => void; connect: (key: string) => void; cancel?: () => void;
+  pickWindow: ReactNode;
 }) {
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const groups = useMemo(() => {
@@ -119,7 +123,10 @@ export function TargetPicker({ targets, query, onQuery, choice, onChoice, select
   return <main className="picker-page">
     <section className="picker panel" aria-labelledby="picker-title">
       <header className="picker-header"><h1 id="picker-title">Choose a target</h1>
-        <button onClick={refresh} disabled={loading} className="with-icon"><Icon name="refresh"/>Refresh</button></header>
+        <div className="tools">{pickWindow}
+          <button onClick={refresh} disabled={loading} className="with-icon"><Icon name="refresh"/>Refresh</button>
+        </div>
+      </header>
       <div className="picker-search">
         <label className="search-field"><Icon name="search"/><input aria-label="Filter targets" autoFocus
           value={query} onChange={event => onQuery(event.target.value)} placeholder="Filter by process, PID, or window title"/></label>
@@ -420,6 +427,31 @@ export function DetailPanel({ row, context, state, error, loading, actions, valu
 
 export const sortOptions: [Sort, string][] = [["relevance", "Best match"], ["name", "Name"], ["aid", "AutomationId"], ["type", "Control type"]];
 
+function PickerKeySetting({ value, change }: { value: PickerKey; change: (key: PickerKey) => void }) {
+  const [recording, setRecording] = useState(false);
+  function record(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!recording) return;
+    event.preventDefault();
+    if (event.key === "Escape") { setRecording(false); return; }
+    if (event.repeat || event.nativeEvent.isComposing || event.key === "Unidentified") return;
+    // WebView2 reports Windows virtual-key codes in native keydown events.
+    const code = event.nativeEvent.keyCode;
+    if (code < 8 || code > 254) return;
+    const names: Record<string, string> = { Control: "Ctrl", " ": "Space", Meta: "Windows", AltGraph: "Right Alt" };
+    const name = names[event.key] ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key);
+    change({ code: event.key === "AltGraph" ? 165 : code, label: name });
+    setRecording(false);
+  }
+  return <div className="setting-row"><span>Element picker key</span><div className="tools">
+    <button type="button" aria-label={recording ? "Press the element picker key. Escape cancels." : `Change element picker key, currently ${value.label}`}
+      onClick={() => setRecording(!recording)} onKeyDown={record} onBlur={() => setRecording(false)}>
+      {recording ? "Press a key" : value.label}
+    </button>
+    <button type="button" className="text-button" disabled={value.code === defaults.pickerKey.code}
+      onClick={() => change(defaults.pickerKey)}>Reset</button>
+  </div></div>;
+}
+
 export function SettingsPage({ value, change, close, reset, saveError, retry }: {
   value: Preferences; change: (patch: Partial<Preferences>) => void; close: () => void; reset: () => void;
   saveError: string; retry: () => void;
@@ -455,6 +487,7 @@ export function SettingsPage({ value, change, close, reset, saveError, retry }: 
         <p className="quiet section-copy">Raw view includes the broadest exposed hierarchy. Control view focuses on interactive controls. Some virtualized elements appear when the target realizes them.</p>
       </section>
       <section className="setting-group"><h2>Highlighting</h2>
+        <PickerKeySetting value={value.pickerKey} change={pickerKey => change({ pickerKey })}/>
         <label className="setting-row"><span>Border color</span><input type="color" value={value.highlightColor}
           onChange={event => change({ highlightColor: event.target.value })}/></label>
         {number("highlightThickness", "Border thickness (px)", 12)}{toggle("highlightLabels", "Show element ID label")}
