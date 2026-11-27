@@ -11,12 +11,14 @@ use std::thread;
 use std::time::Duration;
 use uiaui_core::{
     Backend, Config, Connection, Element, ElementId, Freshness, LiveReply, Picker, PickerEvent,
-    PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target, Timing, WatchInfo,
-    WatchOptions, WatchStream, WatchUpdate,
+    PickerMode, Request, Results, Scope, SearchFilter, Session, Status, Target, Timing, TreeView,
+    WatchInfo, WatchOptions, WatchStream, WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
 const TREE_INDENT: &str = "  ";
+const USAGE: &str =
+    "uiaui [--tree-view raw|control] [--reconcile-min SECONDS] [--reconcile-max SECONDS]";
 const HELP: &str = "\
 targets, t                        List processes and their windows
 attach, a <number>                Attach to a target from the latest list
@@ -33,7 +35,7 @@ unhighlight                      Clear the highlight
 watch [selector] [--fields names] [--interval ms]  Pin an element or list watches
 unwatch <id|all>                  Stop one or all watches
 refresh, r [selector]             Queue a refresh of the scope or a branch
-status, st                        Show coverage and freshness
+status, st                        Show tree view, coverage, and freshness
 diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
 Add --exact for full Name/AutomationId matches. Quote values containing spaces.
@@ -568,11 +570,8 @@ impl Shell {
                 }
                 self.page_text()
             }
-            Command::Status => self
-                .backend
-                .session()
-                .map_or_else(|| "No target attached.".into(), status_text),
-            Command::Diagnostics => diagnostics_text(self.session()?),
+            Command::Status => status_text(self.backend.session(), self.backend.tree_view()),
+            Command::Diagnostics => diagnostics_text(self.session()?, self.backend.tree_view()),
             Command::Inspect(selector, details) => {
                 let Some(ids) = self.select(Some(selector), false)? else {
                     return Ok(self.selection_text());
@@ -802,7 +801,14 @@ fn property(value: Option<&str>) -> String {
     }
 }
 
-fn status_text(session: &Session) -> String {
+fn status_text(session: Option<&Session>, view: TreeView) -> String {
+    let view = match view {
+        TreeView::Raw => "Raw",
+        TreeView::Control => "Control",
+    };
+    let Some(session) = session else {
+        return format!("No target attached.\nTree view · {view}");
+    };
     let status = session.status();
     let state = match status.connection {
         Connection::Indexing => "Indexing (partial coverage)",
@@ -812,7 +818,7 @@ fn status_text(session: &Session) -> String {
         Connection::Detached => "Detached",
     };
     let mut output = format!(
-        "{} (PID {}) · {state} · {} indexed · {} pending",
+        "{} (PID {}) · {state} · {} indexed · {} pending\nTree view · {view}",
         safe(&session.target().label),
         session.target().pid,
         status.indexed,
@@ -827,9 +833,9 @@ fn status_text(session: &Session) -> String {
     output
 }
 
-fn diagnostics_text(session: &Session) -> String {
+fn diagnostics_text(session: &Session, view: TreeView) -> String {
     let data = session.diagnostics();
-    let mut output = status_text(session);
+    let mut output = status_text(Some(session), view);
     for (label, time) in [
         ("First indexed result", data.first_result),
         ("Initial coverage", data.initial_coverage),
@@ -1212,17 +1218,21 @@ fn handle_line(
     true
 }
 
-pub fn run() -> Res<()> {
+fn startup_config(mut args: impl Iterator<Item = String>) -> Res<Option<Config>> {
     let mut config = Config::default();
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let interval = match arg.as_str() {
             "--reconcile-min" => &mut config.reconcile_min,
             "--reconcile-max" => &mut config.reconcile_max,
-            "--help" | "-h" => {
-                println!("uiaui [--reconcile-min SECONDS] [--reconcile-max SECONDS]\n\n{HELP}");
-                return Ok(());
+            "--tree-view" => {
+                config.tree_view = match args.next().as_deref() {
+                    Some("raw") => TreeView::Raw,
+                    Some("control") => TreeView::Control,
+                    _ => return Err("Expected raw or control after --tree-view.".into()),
+                };
+                continue;
             }
+            "--help" | "-h" => return Ok(None),
             _ => {
                 return Err(format!(
                     "Unknown option {}. Use --help for usage.",
@@ -1236,6 +1246,14 @@ pub fn run() -> Res<()> {
             .ok_or("Expected a reconciliation interval in seconds.")?;
         *interval = Duration::from_secs(seconds);
     }
+    Ok(Some(config))
+}
+
+pub fn run() -> Res<()> {
+    let Some(config) = startup_config(std::env::args().skip(1))? else {
+        println!("{USAGE}\n\n{HELP}");
+        return Ok(());
+    };
     let mut shell = Shell {
         backend: Backend::with_config(config)?,
         picker: None,
@@ -1290,6 +1308,23 @@ pub fn run() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_tree_view_defaults_to_raw_and_accepts_control() {
+        let config = |args: &[&str]| startup_config(args.iter().map(|arg| (*arg).to_owned()));
+        assert_eq!(config(&[]).unwrap().unwrap().tree_view, TreeView::Raw);
+        assert_eq!(
+            config(&["--tree-view", "raw"]).unwrap().unwrap().tree_view,
+            TreeView::Raw
+        );
+        let control = config(&["--tree-view", "control", "--reconcile-min", "3"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(control.tree_view, TreeView::Control);
+        assert_eq!(control.reconcile_min, Duration::from_secs(3));
+        assert!(config(&["--tree-view"]).is_err());
+        assert!(config(&["--tree-view", "content"]).is_err());
+    }
 
     #[test]
     fn parses_pick_commands_without_extra_arguments() {

@@ -10,7 +10,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Pick a window | Both | **Pick window** in the target chooser or switcher | `pick window` in an interactive terminal | Outline eligible windows on hover, attach on click, and preserve the current session on Escape. |
 | Pick an element | Both | **Pick elements**, then hold the key configured in Settings and click | `pick element` in an interactive terminal | Preview within the attached scope, capture the click, and retry while the branch indexes. Desktop reveals the element. CLI prints its element ID and ancestor path. |
 | Browse the tree | Both | Expand or collapse branches in the tree pane | `children [selector]` | Browse indexed parent and child relationships in the attached scope. |
-| Select a tree view | Planned gap | Settings → Discovery and freshness → **UI Automation tree** | Raw today. Planned `--tree-view raw\|control` | Raw is the default. Changing views in an attached desktop session rebuilds the index and invalidates element IDs. |
+| Select a tree view | Both | Settings → Discovery and freshness → **UI Automation tree** | Start with `--tree-view raw\|control`. Check `status` for the active view | Raw is the default. Changing views in an attached desktop session rebuilds the index and invalidates element IDs. |
 | Refresh and reconcile | Both | Target menu → **Refresh Current Scope** or **Refresh Selected Branch**. Reconciliation intervals in Settings | `refresh [selector]`, `--reconcile-min`, `--reconcile-max` | Refresh the scope or one branch. Periodic reconciliation covers changes without usable UIA events. |
 | Control background discovery | Planned gap | Target menu → **Pause/Resume Background Discovery**. **Event-driven refresh** in Settings | Background discovery and events enabled by default. Prompt controls and `status` reporting planned | Explicit refresh remains available while background discovery is paused. |
 | Search text and control type | Both | Search bar and **Filters** | `search`, `--name`, `--aid`, `--exact`, `--type` | Search indexed names and AutomationIds with fuzzy or exact matching. |
@@ -56,6 +56,8 @@ cargo run --locked
 ```
 
 Or build the standalone executable with `cargo build --locked --release` and run `target\release\uiaui.exe`.
+
+The CLI uses the Raw UI Automation tree by default. To use Control view, start with `uiaui --tree-view control` or `cargo run --locked -- --tree-view control`. Run `status` to see the active view. The startup choice applies to every target you attach to in that CLI run.
 
 At the prompt, type:
 
@@ -132,7 +134,7 @@ Redirecting a watch replaces the log when the watch starts and appends changes u
 
 ## Coverage and freshness
 
-Search covers the exposed raw UI Automation tree of the selected target. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.
+Search covers the selected target's exposed UI Automation tree in the active view. Raw shows the broadest exposed hierarchy. Control uses the provider's control view. Results appear as discovery progresses. `Current` means there are no outstanding refreshes. Virtualized or otherwise unexposed items may be absent. If the target closes, the last snapshot remains searchable as stale until you detach or attach to another target.
 
 Provider events normally trigger refreshes of the affected branch. Reconciliation covers changes that produce no usable events. Its default interval is 10–120 seconds per window. For faster feedback while debugging a provider, run:
 
@@ -145,3 +147,5 @@ Use `refresh` for the whole scope or `refresh <id>` for a branch. Use `diagnosti
 ## Verify
 
 Run `cargo test --locked` for focused unit tests. To smoke-test the native integration, attach to a running standard Windows app, find an element, inspect it, and highlight it. Change an exposed control in the target and search again to see the refreshed results. Close the target and check that `status` reports it unavailable and a new search labels the retained results stale.
+
+For a picker smoke test, leave an exposed part of the target visible behind the inspector or terminal. In both clients, start window picking, hover to check the preview, then press Escape and verify the previous session is intact. Start another pick and click to attach. While a branch is still indexing, pick a control in that branch and verify the click is captured without activating the control. Desktop should reveal the picked row. The CLI should clear the preview, print the ID and path, and return to the prompt. Repeat the CLI element pick with Escape during indexing to verify it cancels and keeps the session.

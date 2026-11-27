@@ -261,6 +261,12 @@ impl Backend {
         self.session.as_ref()
     }
 
+    pub fn tree_view(&self) -> TreeView {
+        self.session
+            .as_ref()
+            .map_or(self.config.tree_view, |session| session.0.config.tree_view)
+    }
+
     pub fn configure(&mut self, config: Config) -> Res<()> {
         validate_config(config)?;
         if let Some(session) = self.session()
