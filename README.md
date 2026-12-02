@@ -7,6 +7,7 @@ A Windows inspector for the accessibility elements exposed by another app. The s
 | Capability | Status | Desktop entry point | CLI entry point | Shared behavior and parity target |
 | --- | --- | --- | --- | --- |
 | Target attachment | Both | Choose a target, target switcher, **Disconnect Target** | `targets`, `attach`, `detach` | Attach to an entire process or one window. Each client owns its session. |
+| Reattach and recall targets | Both | Automatic while waiting, **Recent targets** in the target chooser, **Reattach when the target reopens** and **Reopen the last target on launch** in Settings | Automatic while waiting, `attach last`, `reconnect on\|off`, `--no-reconnect` | When the target closes, the session keeps its stale index and waits. When exactly one new process or window matches the executable, AppUserModelID, window class, and title, it reattaches with new element IDs. Targets that were already running are never chosen. If several match equally well, the user chooses. |
 | Pick a window | Both | **Pick window** in the target chooser or switcher | `pick window` in an interactive terminal | Outline eligible windows on hover, attach on click, and preserve the current session on Escape. |
 | Pick an element | Both | **Pick elements**, then hold the key configured in Settings and click | `pick element` in an interactive terminal | Preview within the attached scope, capture the click, and retry while the branch indexes. Desktop reveals the element. CLI prints its element ID and ancestor path. |
 | Browse the tree | Both | Expand or collapse branches in the tree pane | `children [selector]` | Browse indexed parent and child relationships in the attached scope. |
@@ -44,7 +45,7 @@ The script uses the Windows Rust toolchain, Microsoft C++ Build Tools, and Node.
 
 The desktop installer provisions WebView2 when needed. The local builds are unsigned. Run the desktop app in development with `npm ci` followed by `npm run tauri dev` from `desktop/`.
 
-Desktop preferences are stored per user. Choose a process or window to open its collapsed UIA tree. Double-click a branch to expand or collapse it. Use the top-left switcher to change applications. Search shows matches in the tree pane, and **Reveal in tree** opens the hierarchy around a match.
+Desktop preferences are stored per user. If the target closes, the inspector waits for it to reopen and reattaches. Desktop restores the selected element and checked highlights when it finds them in the new tree. Recent targets are listed in the target chooser. Choose a process or window to open its collapsed UIA tree. Double-click a branch to expand or collapse it. Use the top-left switcher to change applications. Search shows matches in the tree pane, and **Reveal in tree** opens the hierarchy around a match.
 
 Hover an element to preview its outline on the target. **Follow selection** keeps the current element outlined until you select another one. Check any number of tree rows to keep their outlines visible as you browse. Selecting an element opens Details and automatically watches its readable properties, including values inside supported patterns. Changes update the displayed values and pulse the target outline twice. Settings and Diagnostics are available from the application menu.
 
