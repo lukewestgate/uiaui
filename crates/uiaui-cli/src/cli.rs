@@ -6,22 +6,23 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use uiaui_core::{
-    Backend, Config, Connection, Element, ElementId, Freshness, FreshnessFilter, LiveReply, Picker,
-    PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, SearchOrder, Session, Status,
-    Target, Timing, TreeView, Visibility, WatchInfo, WatchOptions, WatchStream, WatchUpdate,
+    Backend, Config, Connection, Element, ElementId, Freshness, FreshnessFilter, LiveReply, Match,
+    Picker, PickerEvent, PickerMode, Request, Results, Scope, SearchFilter, SearchOrder, Session,
+    Status, Target, TargetSpec, Timing, TreeView, Visibility, WatchInfo, WatchOptions, WatchStream,
+    WatchUpdate,
 };
 
 const PAGE_SIZE: usize = 20;
 const TREE_INDENT: &str = "  ";
-const USAGE: &str =
-    "uiaui [--tree-view raw|control] [--reconcile-min SECONDS] [--reconcile-max SECONDS]";
+const USAGE: &str = "uiaui [--tree-view raw|control] [--reconcile-min SECONDS] [--reconcile-max SECONDS] [--no-reconnect]";
 const HELP: &str = "\
 targets, t                        List processes and their windows
 attach, a <number>                Attach to a target from the latest list
+attach last                       Attach to the last target again, even after either app restarted
 pick window                       Click a window to attach (interactive only)
 pick element                      Click an element to show its ID and path (interactive only)
 detach, dt                        End the current session
@@ -38,6 +39,7 @@ refresh, r [selector]             Queue a refresh of the scope or a branch
 pause                            Pause background discovery
 resume                           Resume background discovery
 events on|off                    Turn event-driven refresh on or off
+reconnect on|off                 Reattach automatically when a closed target reopens
 status, st                        Show tree view, discovery settings, and coverage
 diagnostics, diag                 Show timings, events, and recent errors
 Selectors accept an element ID or filters: --aid VALUE --name VALUE --type TYPE
@@ -56,6 +58,7 @@ type Res<T> = Result<T, String>;
 enum Command<'a> {
     Targets,
     Attach(usize),
+    AttachLast,
     Pick(PickKind),
     Detach,
     Search(Cow<'a, str>, SearchFilter<'a>, SearchOrder),
@@ -70,6 +73,7 @@ enum Command<'a> {
     Refresh(Option<Selector<'a>>),
     Discovery(bool),
     Events(bool),
+    Reconnect(bool),
     Status,
     Diagnostics,
     Help,
@@ -291,6 +295,7 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
     };
     let command = match canonical {
         "targets" if rest.is_empty() => Command::Targets,
+        "attach" if rest.eq_ignore_ascii_case("last") => Command::AttachLast,
         "attach" => Command::Attach(
             rest.parse::<usize>()
                 .ok()
@@ -358,6 +363,9 @@ fn parse(line: &str) -> Res<Option<Command<'_>>> {
         "events" if rest.eq_ignore_ascii_case("on") => Command::Events(true),
         "events" if rest.eq_ignore_ascii_case("off") => Command::Events(false),
         "events" => return Err("Use events on or events off.".into()),
+        "reconnect" if rest.eq_ignore_ascii_case("on") => Command::Reconnect(true),
+        "reconnect" if rest.eq_ignore_ascii_case("off") => Command::Reconnect(false),
+        "reconnect" => return Err("Use reconnect on or reconnect off.".into()),
         "status" if rest.is_empty() => Command::Status,
         "diagnostics" if rest.is_empty() => Command::Diagnostics,
         "help" if rest.is_empty() => Command::Help,
@@ -429,6 +437,8 @@ struct Shell {
     targets: Vec<Target>,
     page: Option<Page>,
     current: Arc<AtomicU64>,
+    /// The session whose closing and reopening the reporter announces.
+    monitored: Arc<Mutex<Option<Session>>>,
 }
 
 enum Outcome {
@@ -482,6 +492,8 @@ impl Shell {
 
     fn finish_attach(&mut self, session: &Session) -> String {
         self.current.store(session.id(), Ordering::Release);
+        *self.monitored.lock().unwrap() = Some(session.clone());
+        remember(session.target().spec());
         self.page = None;
         let discovery = if self.backend.config().background {
             "Indexing runs in the background."
@@ -509,7 +521,7 @@ impl Shell {
             ),
             PickKind::Element => {
                 let session = self.session()?;
-                if session.status().connection == Connection::Unavailable {
+                if !session.status().connection.is_live() {
                     return Err("The target is no longer available.".into());
                 }
                 (
@@ -557,7 +569,36 @@ impl Shell {
         }
     }
 
+    /// Switches to the session that replaced the current one after its
+    /// target reopened. The reporter announces the change.
+    fn adopt_reattached(&mut self) {
+        if let Some(session) = self.backend.poll_reattach() {
+            self.current.store(session.id(), Ordering::Release);
+            remember(session.target().spec());
+            self.page = None;
+        }
+    }
+
+    fn attach_last(&mut self) -> Res<String> {
+        let spec = recall()?;
+        let target = match self.backend.resolve(&spec)? {
+            Match::Found(target) => target,
+            Match::Missing => return Err(format!("{} is not running.", safe(&spec.describe()))),
+            Match::Ambiguous(_) => {
+                return Err(format!(
+                    "Several running targets match {}. Use targets and attach <number>.",
+                    safe(&spec.describe())
+                ));
+            }
+        };
+        self.backend.validate_target(&target)?;
+        self.current.store(0, Ordering::Release);
+        let session = self.backend.attach(target)?;
+        Ok(self.finish_attach(&session))
+    }
+
     fn command(&mut self, command: Command<'_>, interactive: bool) -> Res<Outcome> {
+        self.adopt_reattached();
         let text = match command {
             Command::Targets => {
                 self.targets = self.backend.targets()?;
@@ -592,9 +633,11 @@ impl Shell {
                 let session = self.backend.attach(target)?;
                 self.finish_attach(&session)
             }
+            Command::AttachLast => self.attach_last()?,
             Command::Pick(kind) => self.pick(kind, interactive)?,
             Command::Detach => {
                 self.current.store(0, Ordering::Release);
+                *self.monitored.lock().unwrap() = None;
                 self.backend.detach()?;
                 self.page = None;
                 "Detached.".into()
@@ -713,6 +756,17 @@ impl Shell {
                     "Event-driven refresh enabled.".into()
                 } else {
                     "Event-driven refresh disabled.".into()
+                }
+            }
+            Command::Reconnect(reconnect) => {
+                self.backend.configure(Config {
+                    reconnect,
+                    ..self.backend.config()
+                })?;
+                if reconnect {
+                    "The inspector reattaches when a closed target reopens.".into()
+                } else {
+                    "Automatic reattachment disabled.".into()
                 }
             }
             Command::Help => HELP.into(),
@@ -915,8 +969,9 @@ fn status_text(backend: &Backend) -> String {
         "Paused"
     };
     let events = if config.events { "On" } else { "Off" };
+    let reconnect = if config.reconnect { "On" } else { "Off" };
     let settings = format!(
-        "Tree view · {view}\nBackground discovery · {background}\nEvent-driven refresh · {events}"
+        "Tree view · {view}\nBackground discovery · {background}\nEvent-driven refresh · {events}\nReattach on reopen · {reconnect}"
     );
     let Some(session) = backend.session() else {
         return format!("No target attached.\n{settings}");
@@ -926,6 +981,7 @@ fn status_text(backend: &Backend) -> String {
         Connection::Indexing => "Indexing (partial coverage)",
         Connection::Refreshing => "Refreshing changed areas",
         Connection::Current => "Current",
+        Connection::Waiting => "Waiting for the target to reopen (cached results are stale)",
         Connection::Unavailable => "Target unavailable (cached results are stale)",
         Connection::Detached => "Detached",
     };
@@ -1128,9 +1184,52 @@ struct ActiveWatch {
     log: Option<PathBuf>,
 }
 
+/// Announces when the monitored target closes and when the inspector
+/// reattaches to it after it reopens.
+#[derive(Default)]
+struct TargetMonitor {
+    turns: u32,
+    notice: Option<String>,
+}
+
+impl TargetMonitor {
+    fn check(&mut self, monitored: &Mutex<Option<Session>>) -> Option<String> {
+        self.turns = self.turns.wrapping_add(1);
+        if !self.turns.is_multiple_of(8) {
+            return None;
+        }
+        let mut monitored = monitored.lock().unwrap();
+        let session = monitored.as_ref()?;
+        if let Some(mut next) = session.successor() {
+            while let Some(later) = next.successor() {
+                next = later;
+            }
+            let text = format!(
+                "{} reopened. Attached to {} (PID {}). Element IDs from the previous session no longer apply.",
+                safe(&session.target().spec().describe()),
+                safe(&next.target().label),
+                next.target().pid
+            );
+            *monitored = Some(next);
+            self.notice = None;
+            return Some(text);
+        }
+        let status = session.status();
+        let notice = (status.connection == Connection::Waiting)
+            .then_some(status.error)
+            .flatten();
+        if notice == self.notice {
+            return None;
+        }
+        self.notice.clone_from(&notice);
+        notice.map(|text| safe(&text))
+    }
+}
+
 fn reporter(
     mut print: impl FnMut(String) + Send + 'static,
     current: Arc<AtomicU64>,
+    monitored: Arc<Mutex<Option<Session>>>,
 ) -> Res<mpsc::Sender<PendingReply>> {
     let (sender, receiver) = mpsc::channel::<PendingReply>();
     thread::Builder::new()
@@ -1138,11 +1237,15 @@ fn reporter(
         .spawn(move || {
             let mut pending = Vec::new();
             let mut watches: Vec<ActiveWatch> = Vec::new();
+            let mut monitor = TargetMonitor::default();
             loop {
                 match receiver.recv_timeout(Duration::from_millis(25)) {
                     Ok(request) => pending.push(request),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if let Some(notice) = monitor.check(&monitored) {
+                    print(notice);
                 }
                 pending.retain_mut(
                     |PendingReply {
@@ -1333,6 +1436,27 @@ fn handle_line(
     true
 }
 
+fn last_target_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("uiaui").join("last-target.json"))
+}
+
+/// Records the target so `attach last` can find it in a later session.
+fn remember(spec: &TargetSpec) {
+    let Some(path) = last_target_path() else {
+        return;
+    };
+    if let (Some(directory), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(spec)) {
+        let _ = std::fs::create_dir_all(directory).and_then(|()| std::fs::write(&path, bytes));
+    }
+}
+
+fn recall() -> Res<TargetSpec> {
+    let path = last_target_path().ok_or("No previous target is recorded.")?;
+    let bytes = std::fs::read(path).map_err(|_| "No previous target is recorded.")?;
+    serde_json::from_slice(&bytes).map_err(|_| "The recorded previous target is unreadable.".into())
+}
+
 fn startup_config(mut args: impl Iterator<Item = String>) -> Res<Option<Config>> {
     let mut config = Config::default();
     while let Some(arg) = args.next() {
@@ -1345,6 +1469,10 @@ fn startup_config(mut args: impl Iterator<Item = String>) -> Res<Option<Config>>
                     Some("control") => TreeView::Control,
                     _ => return Err("Expected raw or control after --tree-view.".into()),
                 };
+                continue;
+            }
+            "--no-reconnect" => {
+                config.reconnect = false;
                 continue;
             }
             "--help" | "-h" => return Ok(None),
@@ -1375,9 +1503,14 @@ pub fn run() -> Res<()> {
         targets: Vec::new(),
         page: None,
         current: Arc::new(AtomicU64::new(0)),
+        monitored: Arc::new(Mutex::new(None)),
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        let reporter = reporter(|output| println!("{output}"), Arc::clone(&shell.current))?;
+        let reporter = reporter(
+            |output| println!("{output}"),
+            Arc::clone(&shell.current),
+            Arc::clone(&shell.monitored),
+        )?;
         for line in io::stdin().lock().lines() {
             if !handle_line(
                 &mut shell,
@@ -1399,6 +1532,7 @@ pub fn run() -> Res<()> {
             let _ = printer.print(format!("{output}\n"));
         },
         Arc::clone(&shell.current),
+        Arc::clone(&shell.monitored),
     )?;
     println!("UIA Inspector · Type help for commands.");
     loop {
@@ -1430,7 +1564,14 @@ mod tests {
         assert_eq!(parse("RESUME"), Ok(Some(Command::Discovery(true))));
         assert_eq!(parse("events OFF"), Ok(Some(Command::Events(false))));
         assert_eq!(parse("events on"), Ok(Some(Command::Events(true))));
+        assert_eq!(parse("reconnect OFF"), Ok(Some(Command::Reconnect(false))));
+        assert_eq!(parse("reconnect on"), Ok(Some(Command::Reconnect(true))));
+        assert_eq!(parse("attach LAST"), Ok(Some(Command::AttachLast)));
+        assert_eq!(parse("a last"), Ok(Some(Command::AttachLast)));
         for command in [
+            "reconnect",
+            "reconnect maybe",
+            "attach first",
             "pause now",
             "resume now",
             "events",
@@ -1454,6 +1595,8 @@ mod tests {
             .unwrap();
         assert_eq!(control.tree_view, TreeView::Control);
         assert_eq!(control.reconcile_min, Duration::from_secs(3));
+        assert!(config(&[]).unwrap().unwrap().reconnect);
+        assert!(!config(&["--no-reconnect"]).unwrap().unwrap().reconnect);
         assert!(config(&["--tree-view"]).is_err());
         assert!(config(&["--tree-view", "content"]).is_err());
     }
