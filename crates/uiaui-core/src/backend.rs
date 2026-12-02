@@ -2172,6 +2172,7 @@ mod tests {
             scope: Scope::Window,
             born: 0,
             window: Some(1),
+            spec: crate::TargetSpec::default(),
         };
         let first = backend.attach(target.clone()).unwrap();
         let mut row = blank(1, None, 1);

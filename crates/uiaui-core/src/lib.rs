@@ -1,9 +1,11 @@
 mod index;
 mod scheduler;
+mod target_spec;
 
 pub use index::{
     Element, ElementId, Freshness, FreshnessFilter, Index, Results, SearchFilter, Visibility,
 };
+pub use target_spec::{Match, Scope, TargetSpec};
 
 #[cfg(windows)]
 mod backend;
@@ -28,9 +30,9 @@ pub use diagnostics::{DiagnosticEvent, Diagnostics, Timing};
 #[cfg(windows)]
 pub use picker::{Picker, PickerEvent, PickerMode};
 #[cfg(windows)]
-pub use platform::overlay::OverlayStyle;
+pub use platform::Target;
 #[cfg(windows)]
-pub use platform::{Scope, Target};
+pub use platform::overlay::OverlayStyle;
 #[cfg(windows)]
 pub use search_order::SearchOrder;
 #[cfg(windows)]
