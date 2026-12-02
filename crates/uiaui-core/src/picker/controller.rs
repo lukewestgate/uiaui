@@ -1,5 +1,5 @@
 use super::{PickerHit, PickerInput, PickerMode, PickerPoint, PickerSample};
-use crate::{Backend, Connection, ElementId, Session};
+use crate::{Backend, ElementId, Session};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
@@ -128,13 +128,10 @@ impl Picker {
         sample: &PickerSample,
         now: Instant,
     ) -> Option<PickerEvent> {
-        if backend.session().is_none_or(|active| {
-            active.id() != session
-                || matches!(
-                    active.status().connection,
-                    Connection::Unavailable | Connection::Detached
-                )
-        }) {
+        if backend
+            .session()
+            .is_none_or(|active| active.id() != session || !active.status().connection.is_live())
+        {
             if once {
                 return Some(PickerEvent::Element {
                     session,
