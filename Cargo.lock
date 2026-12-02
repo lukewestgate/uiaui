@@ -4122,7 +4122,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uiaui-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustyline",
  "serde_json",
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "uiaui-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "uiaui-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
