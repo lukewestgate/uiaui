@@ -573,7 +573,7 @@ function App() {
     inspect: { label: "Refresh Selected Item", disabled: !actionReady, run: refreshDetails },
     reveal: { label: "Reveal in Tree", disabled: selected == null, run: () => revealElement(selectedId.current) },
     shortcuts: { label: "Keyboard Shortcuts", run: () => setDialog({ title: "Keyboard shortcuts", body: `Ctrl+O Choose target · Ctrl+F Search · Ctrl+H Highlight · F5 Refresh · Ctrl+, Settings. Turn on Pick elements, then hold ${prefs.pickerKey.label} and click an element in the target window to reveal it in the tree. Use the arrow keys to navigate results and expand tree branches.` }) },
-    about: { label: "About", run: () => setDialog({ title: "UIA Inspector", body: "Version 0.2.0. Search and inspect the Windows UI Automation tree of a running application." }) },
+    about: { label: "About", run: () => setDialog({ title: "UIA Inspector", body: "Version 0.3.0. Search and inspect the Windows UI Automation tree of a running application." }) },
   };
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
