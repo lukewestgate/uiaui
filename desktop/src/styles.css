@@ -86,6 +86,15 @@ kbd { font-size: .83em; border: 1px solid var(--stroke); border-radius: 4px; pad
 .freshness-mark { margin-inline-start: 4px; color: var(--warning); opacity: .8; font-size: .9em; line-height: 1; }
 .state-indexing, .state-refreshing, .state-paused, .state-possibly-stale { color: var(--warning); }
 .state-target-unavailable, .state-unavailable { color: var(--error); }
+.state-waiting-for-target, .state-waiting { color: var(--warning); }
+.waiting-bar { color: var(--warning); }
+.notice.info { color: var(--text); }
+.recent-targets { padding: 4px 0 10px; border-top: 1px solid var(--faint); }
+.recent-title { color: var(--muted); font-size: .88em; font-weight: 600; padding: 8px 20px 4px; }
+.recent-row { display: grid; grid-template-columns: 26px minmax(160px, 1fr) 110px auto 28px; align-items: center; gap: 10px;
+  padding: 4px 20px; min-height: 41px; }
+.recent-row:hover { background: var(--hover); }
+.recent-row .dim { opacity: .7; }
 .notice { position: absolute; top: 42px; right: 16px; z-index: 15; color: var(--error); display: flex; align-items: center; gap: 8px;
   background: var(--panel); border: 1px solid var(--stroke); border-radius: 6px; padding: 6px 8px 6px 12px; max-width: min(660px, 90vw); }
 .app main { flex: 1; min-height: 0; min-width: 0; }

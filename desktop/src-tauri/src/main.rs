@@ -15,6 +15,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bridge::targets,
             bridge::attach,
+            bridge::recent_targets,
+            bridge::attach_recent,
+            bridge::forget_recent,
             bridge::detach,
             bridge::snapshot,
             bridge::search,

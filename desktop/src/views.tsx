@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { defaults, label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type PickerKey, type Preferences, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchUpdate, type WatchValues } from "./model";
+import { defaults, label, seconds, timestamp, type Diagnostic, type ElementRow, type Entry, type Filters, type PickerKey, type Preferences, type RecentTarget, type Scope, type Sort, type Status, type Target, type TreeRow, type WatchUpdate, type WatchValues } from "./model";
 import { Icon, TypeIcon } from "./icons";
 import { treeGuides, treeIndent } from "./tree-layout";
 
@@ -91,9 +91,29 @@ export function HighlightsMenu({ items, onRemove, clear }: {
   </Menu.Content></Menu.Portal></Menu.Root>;
 }
 
-export function TargetPicker({ targets, query, onQuery, choice, onChoice, selectedScope, onScope,
+const recentState: Record<RecentTarget["state"], string> = { running: "Running", missing: "Not running", ambiguous: "Several running" };
+
+function RecentTargets({ items, open, forget, disabled }: {
+  items: RecentTarget[]; open: (item: RecentTarget) => void; forget: (item: RecentTarget) => void; disabled: boolean;
+}) {
+  return <section className="recent-targets" aria-labelledby="recent-title">
+    <h2 id="recent-title" className="recent-title">Recent targets</h2>
+    {items.map(item => <div key={item.index} className="recent-row">
+      <span className="app-glyph"><Icon name="app"/></span>
+      <span className="menu-identity"><strong className="truncate" title={item.name}>{item.name}</strong>
+        <span className="quiet truncate">{item.scope === "window" ? "Window" : "All windows"}{item.executable && ` · ${item.executable}`}</span></span>
+      <span className={item.state === "running" ? "quiet" : "quiet dim"}>{recentState[item.state]}</span>
+      <button disabled={disabled || item.state !== "running"} onClick={() => open(item)}
+        title={item.state === "ambiguous" ? "Several running targets match. Choose one from the list below." : undefined}>Inspect</button>
+      <button className="icon-button" aria-label={`Forget ${item.name}`} title="Forget" onClick={() => forget(item)}><Icon name="close"/></button>
+    </div>)}
+  </section>;
+}
+
+export function TargetPicker({ targets, recent, openRecent, forgetRecent, query, onQuery, choice, onChoice, selectedScope, onScope,
   loading, error, refresh, connect, cancel, pickWindow }: {
-  targets: Target[]; query: string; onQuery: (value: string) => void; choice: string | null;
+  targets: Target[]; recent: RecentTarget[]; openRecent: (item: RecentTarget) => void; forgetRecent: (item: RecentTarget) => void;
+  query: string; onQuery: (value: string) => void; choice: string | null;
   onChoice: (key: string) => void; selectedScope: Scope; onScope: (scope: Scope) => void;
   loading: boolean; error: string; refresh: () => void; connect: (key: string) => void; cancel?: () => void;
   pickWindow: ReactNode;
@@ -135,6 +155,7 @@ export function TargetPicker({ targets, query, onQuery, choice, onChoice, select
           <button aria-pressed={selectedScope === "window"} onClick={() => onScope("window")}>Windows</button>
         </div>
       </div>
+      {recent.length > 0 && !term && <RecentTargets items={recent} open={openRecent} forget={forgetRecent} disabled={loading}/>}
       <div className="target-table headings" aria-hidden><span>Application or window</span><span>PID</span><span>Scope</span></div>
       <div className="target-list" aria-label="Available targets">
         {loading && !targets.length && <div className="empty">Finding running targets…</div>}
@@ -473,6 +494,7 @@ export function SettingsPage({ value, change, close, reset, saveError, retry }: 
       <section className="setting-group"><h2>General</h2>
         {toggle("restoreWindow", "Restore window size and position")}{toggle("restorePanels", "Restore panel layout")}
         {toggle("confirmDisconnect", "Confirm before disconnecting")}{toggle("restoreTargetPicker", "Remember target picker filters")}
+        {toggle("reopenLastTarget", "Reopen the last target on launch")}
       </section>
       <section className="setting-group"><h2>Search</h2>
         {select("matchMode", "Default match mode", [["fuzzy", "Fuzzy"], ["exact", "Exact"]])}
@@ -481,6 +503,7 @@ export function SettingsPage({ value, change, close, reset, saveError, retry }: 
       </section>
       <section className="setting-group"><h2>Discovery and freshness</h2>
         {toggle("background", "Background discovery")}{toggle("events", "Event-driven refresh")}
+        {toggle("reconnect", "Reattach when the target reopens")}
         {select("treeView", "UI Automation tree", [["raw", "Raw view"], ["control", "Control view"]])}
         {number("reconcileMin", "Minimum reconciliation interval (s)", 86400)}
         {number("reconcileMax", "Maximum reconciliation interval (s)", 86400)}

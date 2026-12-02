@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { arrangeRows, flattenTree, type ElementRow, type Entry } from "./model";
+import { arrangeRows, elementPath, findPath, flattenTree, type ElementRow, type Entry } from "./model";
 import { treeGuides, treeIndent, treeMinWidth } from "./tree-layout";
 
 function row(id: number, parent: number | null, name: string, control_type = "Button"): ElementRow {
@@ -37,5 +37,40 @@ describe("indexed inspector views", () => {
     expect(guides.offset + guides.full + guides.compact).toBe(treeIndent(deep.depth));
     expect(guides.compact).toBe(7 * guides.step);
     expect(treeMinWidth([deep]) - treeMinWidth([{ ...deep, depth: 0 }])).toBe(treeIndent(deep.depth));
+  });
+});
+
+function tree(rows: ElementRow[]) {
+  const index = new Map<number, Entry>(rows.map(item => [item.id, [item, "Indexed"]]));
+  const children = new Map<number | null, Entry[]>();
+  for (const entry of index.values()) {
+    const parent = entry[0].parent !== null && index.has(entry[0].parent) ? entry[0].parent : null;
+    children.set(parent, [...children.get(parent) ?? [], entry]);
+  }
+  return { index, children };
+}
+
+describe("restoring elements after reattaching", () => {
+  const before = tree([
+    row(1, null, "notes.txt - Notepad", "Window"),
+    row(2, 1, "OK"), row(3, 1, "OK"), row(4, 1, "Cancel"),
+  ]);
+
+  it("finds the same element in a new session whose window title changed", () => {
+    const after = tree([
+      row(10, null, "Untitled - Notepad", "Window"),
+      row(11, 10, "Cancel"), row(12, 10, "OK"), row(13, 10, "OK"),
+    ]);
+    expect(findPath(after.children, elementPath(before.index, before.children, 3)!)).toBe(13);
+    expect(findPath(after.children, elementPath(before.index, before.children, 4)!)).toBe(11);
+    expect(findPath(after.children, elementPath(before.index, before.children, 1)!)).toBe(10);
+  });
+
+  it("waits while the element is not indexed and refuses ambiguous renamed matches", () => {
+    const path = elementPath(before.index, before.children, 2)!;
+    expect(findPath(tree([row(10, null, "Untitled - Notepad", "Window")]).children, path)).toBeNull();
+    const twoWindows = tree([row(10, null, "a", "Window"), row(20, null, "b", "Window"), row(11, 10, "OK")]);
+    expect(findPath(twoWindows.children, path)).toBeNull();
+    expect(elementPath(before.index, before.children, 99)).toBeNull();
   });
 });

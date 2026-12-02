@@ -64,12 +64,7 @@ impl From<PickerEvent> for PickEvent {
             } => Self::ElementError { session, message },
             PickerEvent::Window(Ok(session)) => Self::Window {
                 pulse: pulse_for(&session),
-                target: TargetRow {
-                    key: format!("picked-{}", session.id()),
-                    pid: session.target().pid,
-                    name: session.target().label.clone(),
-                    scope: "window",
-                },
+                target: TargetRow::new(session.target(), format!("picked-{}", session.id())),
             },
             PickerEvent::Window(Err(message)) => Self::WindowError { message },
             PickerEvent::Cancelled => Self::Cancelled,
