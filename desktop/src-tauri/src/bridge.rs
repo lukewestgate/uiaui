@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uiaui_core::{
-    Backend, Config, Diagnostics, Element, Freshness, FreshnessFilter, LiveReply, OverlayStyle,
-    Picker, PickerMode, Request, Scope, SearchFilter, SearchOrder, Session, Status, Target,
-    TreeView, Visibility, WatchOptions, WatchStream,
+    Backend, Config, Diagnostics, Element, Freshness, FreshnessFilter, LiveReply, Match,
+    OverlayStyle, Picker, PickerMode, Request, Scope, SearchFilter, SearchOrder, Session, Status,
+    Target, TargetSpec, TreeView, Visibility, WatchOptions, WatchStream,
 };
 
 pub mod picker;
@@ -45,6 +45,8 @@ pub struct Preferences {
     tree_view: TreeView,
     background: bool,
     events: bool,
+    reconnect: bool,
+    reopen_last_target: bool,
     reconcile_min: u64,
     reconcile_max: u64,
     highlight_color: String,
@@ -87,6 +89,8 @@ impl Default for Preferences {
             tree_view: TreeView::Raw,
             background: true,
             events: true,
+            reconnect: true,
+            reopen_last_target: false,
             reconcile_min: 10,
             reconcile_max: 120,
             highlight_color: "#ffea40".into(),
@@ -125,6 +129,7 @@ impl Preferences {
             tree_view: self.tree_view,
             background: self.background,
             events: self.events,
+            reconnect: self.reconnect,
         }
     }
 
@@ -154,7 +159,29 @@ pub struct Desktop {
     preferences: Mutex<Preferences>,
     watch_streams: Mutex<BTreeMap<u64, WatchRelay>>,
     picker: Mutex<Result<Picker>>,
+    recent: Mutex<Vec<TargetSpec>>,
     path: PathBuf,
+}
+
+const RECENT_LIMIT: usize = 8;
+
+/// Whether two specs name the same remembered target, so the list keeps one entry for it.
+fn same_recent(a: &TargetSpec, b: &TargetSpec) -> bool {
+    a.scope == b.scope
+        && a.executable.eq_ignore_ascii_case(&b.executable)
+        && a.app_id == b.app_id
+        && a.class == b.class
+        && (a.scope == Scope::Process || a.title == b.title)
+}
+
+fn remember(recent: &mut Vec<TargetSpec>, spec: &TargetSpec) -> bool {
+    if recent.first() == Some(spec) {
+        return false;
+    }
+    recent.retain(|item| !same_recent(item, spec));
+    recent.insert(0, spec.clone());
+    recent.truncate(RECENT_LIMIT);
+    true
 }
 
 struct WatchRelay {
@@ -192,14 +219,34 @@ impl Desktop {
             preferences.picker_key = PickerKey::default();
         }
         let picker = Picker::start(Some(preferences.picker_key.code));
+        let recent = std::fs::read(path.with_file_name("recent-targets.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         Ok(Self {
             backend: Mutex::new(backend),
             catalog: Mutex::new(Catalog::default()),
             preferences: Mutex::new(preferences),
             watch_streams: Mutex::new(BTreeMap::new()),
             picker: Mutex::new(picker),
+            recent: Mutex::new(recent),
             path,
         })
+    }
+
+    /// Moves the target to the front of the recent targets and saves the list.
+    fn remember(&self, spec: &TargetSpec) {
+        let mut recent = self.recent.lock().unwrap();
+        if remember(&mut recent, spec) {
+            self.save_recent(&recent);
+        }
+    }
+
+    fn save_recent(&self, recent: &[TargetSpec]) {
+        let path = self.path.with_file_name("recent-targets.json");
+        if let (Some(directory), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(recent)) {
+            let _ = std::fs::create_dir_all(directory).and_then(|()| std::fs::write(&path, bytes));
+        }
     }
 
     fn stop_picker(&self, backend: &Backend) {
@@ -217,6 +264,13 @@ impl Desktop {
             .cloned()
             .ok_or_else(|| "The target session changed.".into())
     }
+}
+
+#[derive(Clone, Serialize)]
+pub struct Reattached {
+    previous: u64,
+    pulse: Pulse,
+    target: TargetRow,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -267,14 +321,37 @@ pub fn start_events(app: AppHandle) {
     std::thread::spawn(move || {
         let mut previous = None;
         let mut previous_highlights = None;
+        let mut remembered = 0;
         while app.get_webview_window("main").is_some() {
-            let session = app
-                .state::<Desktop>()
-                .backend
-                .lock()
-                .unwrap()
-                .session()
-                .cloned();
+            let state = app.state::<Desktop>();
+            let (session, reattached) = {
+                let mut backend = state.backend.lock().unwrap();
+                let old = backend.session().map(Session::id);
+                let reattached = backend.poll_reattach().zip(old);
+                if reattached.is_some() {
+                    state.stop_picker(&backend);
+                }
+                (backend.session().cloned(), reattached)
+            };
+            if let Some(session) = &session
+                && session.id() != remembered
+            {
+                remembered = session.id();
+                state.remember(session.target().spec());
+            }
+            if let Some((session, previous)) = reattached {
+                let _ = app.emit(
+                    "target-reattached",
+                    Reattached {
+                        previous,
+                        pulse: pulse_for(&session),
+                        target: TargetRow::new(
+                            session.target(),
+                            format!("reattached-{}", session.id()),
+                        ),
+                    },
+                );
+            }
             let current = session.as_ref().map(pulse_for);
             if current != previous {
                 let _ = app.emit("inspector-pulse", &current);
@@ -300,6 +377,24 @@ pub struct TargetRow {
     scope: &'static str,
 }
 
+impl TargetRow {
+    pub fn new(target: &Target, key: String) -> Self {
+        Self {
+            key,
+            pid: target.pid,
+            name: target.label.clone(),
+            scope: scope_name(target.scope),
+        }
+    }
+}
+
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Process => "process",
+        Scope::Window => "window",
+    }
+}
+
 #[tauri::command]
 pub async fn targets(app: AppHandle) -> Result<Vec<TargetRow>> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -311,16 +406,7 @@ pub async fn targets(app: AppHandle) -> Result<Vec<TargetRow>> {
             .targets
             .iter()
             .enumerate()
-            .map(|(index, target)| TargetRow {
-                key: format!("{}-{index}", catalog.version),
-                pid: target.pid,
-                name: target.label.clone(),
-                scope: if target.scope == Scope::Process {
-                    "process"
-                } else {
-                    "window"
-                },
-            })
+            .map(|(index, target)| TargetRow::new(target, format!("{}-{index}", catalog.version)))
             .collect())
     })
     .await
@@ -348,6 +434,126 @@ pub fn attach(state: State<Desktop>, key: String) -> Result<Pulse> {
     backend.validate_target(&target)?;
     state.stop_picker(&backend);
     backend.attach(target).map(|session| pulse_for(&session))
+}
+
+#[derive(Serialize)]
+pub struct RecentRow {
+    index: usize,
+    name: String,
+    scope: &'static str,
+    executable: String,
+    /// "running", "missing", or "ambiguous".
+    state: &'static str,
+}
+
+#[tauri::command]
+pub async fn recent_targets(app: AppHandle) -> Result<Vec<RecentRow>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let recent = state.recent.lock().unwrap().clone();
+        let running = state.backend.lock().unwrap().targets()?;
+        Ok(recent
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| RecentRow {
+                index,
+                name: if spec.title.is_empty() {
+                    spec.describe()
+                } else {
+                    spec.title.clone()
+                },
+                scope: scope_name(spec.scope),
+                executable: spec.executable.clone(),
+                state: match spec.resolve(running.clone(), Target::spec) {
+                    Match::Found(_) => "running",
+                    Match::Missing => "missing",
+                    Match::Ambiguous(_) => "ambiguous",
+                },
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+pub struct Attached {
+    pulse: Pulse,
+    target: TargetRow,
+}
+
+#[tauri::command]
+pub async fn attach_recent(app: AppHandle, index: usize) -> Result<Attached> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let spec = state
+            .recent
+            .lock()
+            .unwrap()
+            .get(index)
+            .cloned()
+            .ok_or("The recent target list changed.")?;
+        let target = match state.backend.lock().unwrap().resolve(&spec)? {
+            Match::Found(target) => target,
+            Match::Missing => return Err(format!("{} is not running.", spec.describe())),
+            Match::Ambiguous(_) => {
+                return Err(format!(
+                    "Several running targets match {}. Choose one from the list.",
+                    spec.describe()
+                ));
+            }
+        };
+        let mut backend = state.backend.lock().unwrap();
+        backend.validate_target(&target)?;
+        state.stop_picker(&backend);
+        let session = backend.attach(target)?;
+        Ok(Attached {
+            pulse: pulse_for(&session),
+            target: TargetRow::new(session.target(), format!("recent-{}", session.id())),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn forget_recent(state: State<Desktop>, index: usize) {
+    let mut recent = state.recent.lock().unwrap();
+    if index < recent.len() {
+        recent.remove(index);
+        state.save_recent(&recent);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recent_targets_keep_one_entry_per_target_and_the_newest_first() {
+    let spec = |scope, title: &str| TargetSpec {
+        scope,
+        executable: "notepad.exe".into(),
+        title: title.into(),
+        ..TargetSpec::default()
+    };
+    let mut recent = Vec::new();
+    assert!(remember(&mut recent, &spec(Scope::Process, "notepad.exe")));
+    assert!(remember(
+        &mut recent,
+        &spec(Scope::Window, "a.txt - Notepad")
+    ));
+    assert!(!remember(
+        &mut recent,
+        &spec(Scope::Window, "a.txt - Notepad")
+    ));
+    let mut renamed = spec(Scope::Process, "notepad.exe");
+    renamed.path = Some(r"C:\Windows\notepad.exe".into());
+    assert!(remember(&mut recent, &renamed));
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0], renamed);
+    for i in 0..20 {
+        remember(&mut recent, &spec(Scope::Window, &i.to_string()));
+    }
+    assert_eq!(recent.len(), RECENT_LIMIT);
+    assert_eq!(recent[0].title, "19");
 }
 
 #[tauri::command]

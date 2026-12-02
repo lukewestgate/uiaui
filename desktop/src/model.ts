@@ -16,11 +16,14 @@ export type ElementRow = {
 export type Entry = [ElementRow, Freshness];
 export type Target = { key: string; pid: number; name: string; scope: Scope };
 export type Status = {
-  connection: "Indexing" | "Refreshing" | "Current" | "Unavailable" | "Detached";
+  connection: "Indexing" | "Refreshing" | "Current" | "Waiting" | "Unavailable" | "Detached";
   partial: boolean; indexed: number; pending: number; error: string | null;
   event_warning: boolean; paused: boolean;
 };
 export type Pulse = { session: number; revision: number; status: Status; last_update: Timestamp | null };
+export type Attached = { pulse: Pulse; target: Target };
+export type Reattached = Attached & { previous: number };
+export type RecentTarget = { index: number; name: string; scope: Scope; executable: string; state: "running" | "missing" | "ambiguous" };
 export type Snapshot = Pulse & { rows: Entry[] };
 export type Inspection = { element: ElementRow; properties: [string, string][]; patterns: string[] };
 export type WatchInfo = { element: number; available: boolean; options: { fields: string[]; interval: Duration }; values: Record<string, string> };
@@ -44,7 +47,8 @@ export type PickerEvent =
   | { kind: "windowError"; message: string }
   | { kind: "cancelled" };
 export type Preferences = {
-  treeView: "raw" | "control"; background: boolean; events: boolean; reconcileMin: number; reconcileMax: number;
+  treeView: "raw" | "control"; background: boolean; events: boolean; reconnect: boolean; reopenLastTarget: boolean;
+  reconcileMin: number; reconcileMax: number;
   highlightColor: string; highlightThickness: number; highlightLabels: boolean; highlightSelection: boolean;
   elementPicking: boolean;
   pickerKey: PickerKey;
@@ -54,7 +58,7 @@ export type Preferences = {
   treeWidth: number; detailsWidth: number; showTree: boolean; showDetails: boolean; geometry: WindowGeometry | null;
 };
 export const defaults: Preferences = {
-  treeView: "raw", background: true, events: true, reconcileMin: 10, reconcileMax: 120,
+  treeView: "raw", background: true, events: true, reconnect: true, reopenLastTarget: false, reconcileMin: 10, reconcileMax: 120,
   highlightColor: "#ffea40", highlightThickness: 3, highlightLabels: false, highlightSelection: true,
   elementPicking: false,
   pickerKey: { code: 17, label: "Ctrl" },
@@ -78,6 +82,9 @@ export type LiveReply =
 export const api = {
   targets: () => invoke<Target[]>("targets"),
   attach: (key: string) => invoke<Pulse>("attach", { key }),
+  recentTargets: () => invoke<RecentTarget[]>("recent_targets"),
+  attachRecent: (index: number) => invoke<Attached>("attach_recent", { index }),
+  forgetRecent: (index: number) => invoke<void>("forget_recent", { index }),
   detach: () => invoke<void>("detach"),
   configurePicker: (mode: PickerMode, session?: number) => invoke<void>("configure_picker", { mode, session }),
   snapshot: (session: number) => invoke<Snapshot>("snapshot", { session }),
@@ -145,4 +152,45 @@ export function flattenTree(children: Map<number | null, Entry[]>, expanded: Set
     if (open) for (let index = next.length - 1; index >= 0; index--) stack.push({ entry: next[index], depth: depth + 1 });
   }
   return rows;
+}
+
+/** One level of an element's location, used to find it again in a new session. */
+export type PathStep = { name: string | null; aid: string | null; type: string | null; nth: number };
+
+const sameKind = (row: ElementRow, step: PathStep) => row.control_type === step.type && row.automation_id === step.aid;
+
+/** The element's location from its window root, or null when it is not indexed. */
+export function elementPath(index: Map<number, Entry>, children: Map<number | null, Entry[]>, id: number): PathStep[] | null {
+  const path: PathStep[] = [];
+  const visited = new Set<number>();
+  let row = index.get(id)?.[0];
+  if (!row) return null;
+  while (row && !visited.has(row.id)) {
+    visited.add(row.id);
+    const parent: number | null = row.parent !== null && index.has(row.parent) ? row.parent : null;
+    const step = { name: row.name, aid: row.automation_id, type: row.control_type, nth: 0 };
+    const current = row;
+    step.nth = (children.get(parent) ?? []).filter(([other]) => sameKind(other, step) && other.name === step.name)
+      .findIndex(([other]) => other.id === current.id);
+    path.unshift({ ...step, nth: Math.max(0, step.nth) });
+    row = parent === null ? undefined : index.get(parent)?.[0];
+  }
+  return path;
+}
+
+/**
+ * Finds the element at `path` in a newly indexed tree. Names must match, except
+ * when exactly one sibling has the same control type and AutomationId, which
+ * covers windows whose titles changed. Returns null until the path is indexed.
+ */
+export function findPath(children: Map<number | null, Entry[]>, path: readonly PathStep[]): number | null {
+  let parent: number | null = null;
+  for (const step of path) {
+    const candidates: Entry[] = (children.get(parent) ?? []).filter(([row]) => sameKind(row, step));
+    const named: Entry[] = candidates.filter(([row]) => row.name === step.name);
+    const match: Entry | undefined = named.length ? named[Math.min(step.nth, named.length - 1)] : candidates.length === 1 ? candidates[0] : undefined;
+    if (!match) return null;
+    parent = match[0].id;
+  }
+  return parent;
 }

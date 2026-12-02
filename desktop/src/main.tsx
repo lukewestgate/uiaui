@@ -3,9 +3,9 @@ import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, arrangeRows, defaults, filtersFor, flattenTree, label, timestamp,
-  type Diagnostic, type ElementRow, type Entry, type Filters, type LiveAction,
-  type PickerEvent, type PickerMode, type Preferences, type Pulse, type Scope, type SearchOptions, type Target } from "./model";
+import { api, arrangeRows, defaults, elementPath, filtersFor, findPath, flattenTree, label, timestamp,
+  type Diagnostic, type ElementRow, type Entry, type Filters, type LiveAction, type PathStep,
+  type PickerEvent, type PickerMode, type Preferences, type Pulse, type Reattached, type RecentTarget, type Scope, type SearchOptions, type Target } from "./model";
 import { ActionButton, Badge, DetailPanel, DiagnosticsPage, ElementPanelMenu, FiltersPopover, FreshnessMark, Menubar,
   SettingsPage, TargetPicker, TargetSwitcher, HighlightsMenu, TreeItem, VirtualRows, sortOptions, type Actions } from "./views";
 import { Icon } from "./icons";
@@ -16,6 +16,9 @@ import "./styles.css";
 type Page = "targets" | "inspector" | "settings" | "diagnostics";
 type IndexedSearch = { text: string; options: SearchOptions };
 type Prompt = { title: string; body: string; confirm?: string; run?: () => void };
+/** Elements to find again after reattaching to a reopened target. */
+type Restore = { selected: PathStep[] | null; checked: PathStep[][]; started: number };
+const RESTORE_TIMEOUT = 60_000;
 
 function Dialog({ value, close }: { value: Prompt; close: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -36,6 +39,7 @@ function App() {
   const saved = useRef(Promise.resolve());
   const [saveError, setSaveError] = useState("");
   const [targets, setTargets] = useState<Target[]>([]);
+  const [recent, setRecent] = useState<RecentTarget[]>([]);
   const [targetQuery, setTargetQuery] = useState("");
   const [targetScope, setTargetScope] = useState<Scope>("process");
   const [choice, setChoice] = useState<string | null>(null);
@@ -48,8 +52,12 @@ function App() {
   const pickerConfig = useRef(Promise.resolve());
   const acceptTargetRef = useRef(acceptTarget);
   acceptTargetRef.current = acceptTarget;
+  const reattachRef = useRef(reattach);
+  reattachRef.current = reattach;
+  const restore = useRef<Restore | null>(null);
   const [targetsError, setTargetsError] = useState("");
   const [notice, setNotice] = useState("");
+  const [info, setInfo] = useState("");
   const [dialog, setDialog] = useState<Prompt | null>(null);
   const [pulse, setPulse] = useState<Pulse | null>(null);
   const session = useRef<number | null>(null);
@@ -111,7 +119,7 @@ function App() {
   const kinds = useMemo(() => [...new Set(entries.map(([row]) => row.control_type ?? "Unknown"))].sort(), [entries]);
   const windows = (children.get(null) ?? []).map(entry => entry[0]);
   const selectedRow = selected == null ? null : index.get(selected)?.[0] ?? retained;
-  const connected = pulse != null && pulse.status.connection !== "Unavailable" && pulse.status.connection !== "Detached";
+  const connected = pulse != null && !["Waiting", "Unavailable", "Detached"].includes(pulse.status.connection);
   highlightEnabled.current = connected;
   const actionReady = connected && selected != null && !!selectedRow;
   const visibleEvents = diagnostics ? { ...diagnostics, log: diagnostics.log.filter(event => event.id > hiddenLogThrough) } : null;
@@ -199,6 +207,7 @@ function App() {
   async function reloadTargets() {
     const version = ++targetListVersion.current;
     setTargetsLoading(true); setTargetsError("");
+    void api.recentTargets().then(items => { if (version === targetListVersion.current) setRecent(items); }).catch(() => setRecent([]));
     try {
       const items = await api.targets();
       if (version === targetListVersion.current) {
@@ -225,6 +234,9 @@ function App() {
       if (value && value.session === session.current) {
         setPulse(previous => !previous || previous.revision <= value.revision ? value : previous);
       }
+    }));
+    keep(listen<Reattached>("target-reattached", ({ payload }) => {
+      if (payload.previous === session.current) reattachRef.current(payload);
     }));
     keep(listen<[number, Record<string, string>] | null>("highlight-status", event => {
       if (event.payload?.[0] === session.current) setHighlightStatus(event.payload[1]);
@@ -278,6 +290,12 @@ function App() {
         }, 230);
       }
       keep(appWindow.onMoved(recordWindow)); keep(appWindow.onResized(recordWindow));
+      if (effective.reopenLastTarget && session.current === null) {
+        try {
+          const result = await api.attachRecent(0);
+          if (alive && session.current === null) acceptTargetRef.current(result.target, result.pulse);
+        } catch (error) { if (alive) setNotice(`The last target was not reopened. ${String(error)}`); }
+      }
     }
     void start().catch(report);
     return () => { alive = false; listeners.forEach(stop => stop()); };
@@ -359,6 +377,41 @@ function App() {
     setWindowPicking(false); setNotice(""); setPage("inspector");
   }
 
+  /** Switches to the session the backend started after the target reopened, keeping the page, search, and elements in view. */
+  function reattach({ pulse: next, target: reopened }: Reattached) {
+    const selectedPath = selectedId.current === null ? null : elementPath(index, children, selectedId.current);
+    const checkedPaths = [...checkedRef.current.keys()].map(id => elementPath(index, children, id))
+      .filter((path): path is PathStep[] => path !== null);
+    const highlights = checkedRef.current.size;
+    clearSessionState(next); setTarget(reopened);
+    restore.current = selectedPath || checkedPaths.length
+      ? { selected: selectedPath, checked: checkedPaths, started: Date.now() } : null;
+    void reloadTargets();
+    setInfo(`${reopened.name} reopened. Reattached to PID ${reopened.pid}.${highlights ? " Restoring checked highlights as they are found." : ""}`);
+  }
+
+  useEffect(() => {
+    if (!info) return;
+    const timeout = window.setTimeout(() => setInfo(""), 6000);
+    return () => window.clearTimeout(timeout);
+  }, [info]);
+
+  async function openRecent(item: RecentTarget) {
+    if (targetsLoading || attachPending.current) return;
+    const version = ++targetSwitch.current;
+    attachPending.current = true; setAttaching(true); setTargetsError("");
+    try {
+      const result = await api.attachRecent(item.index);
+      if (targetSwitch.current === version) acceptTarget(result.target, result.pulse);
+    } catch (error) {
+      if (targetSwitch.current === version) { setTargetsError(String(error)); void reloadTargets(); }
+    } finally { attachPending.current = false; setAttaching(false); }
+  }
+
+  function forgetRecent(item: RecentTarget) {
+    void api.forgetRecent(item.index).then(() => api.recentTargets()).then(setRecent).catch(report);
+  }
+
   async function connect(key: string): Promise<boolean> {
     const selectedTarget = targets.find(item => item.key === key);
     if (!selectedTarget || targetsLoading || attachPending.current) return false;
@@ -404,7 +457,7 @@ function App() {
   }
 
   function rowState(entry: Entry): string | undefined {
-    return unavailable.has(entry[0].id) || pulse?.status.connection === "Unavailable" ? "Unavailable"
+    return unavailable.has(entry[0].id) || (pulse != null && !connected) ? "Unavailable"
       : entry[1] === "Stale" ? "Possibly stale" : undefined;
   }
 
@@ -420,16 +473,38 @@ function App() {
     if (!wasOpen && pulse?.status.partial && !children.get(id)?.length) void operate({ kind: "refresh", id });
   }
 
-  function revealElement(id: number | null) {
+  function revealElement(id: number | null, keepSearch = false) {
     if (id == null || !index.has(id)) { report("This element is currently unavailable in the indexed tree."); return; }
     const parents = new Set<number>();
     let row = index.get(id)?.[0];
     while (row?.parent != null && !parents.has(row.parent)) { parents.add(row.parent); row = index.get(row.parent)?.[0]; }
     setExpanded(previous => new Set([...previous, ...parents]));
-    clearSearch();
+    if (!keepSearch) clearSearch();
     chooseRow(id);
     setReveal(previous => ({ id, request: (previous?.request ?? 0) + 1 }));
   }
+
+  useEffect(() => {
+    const pending = restore.current;
+    if (!pending || sessionId === undefined || !connected) return;
+    if (pending.selected) {
+      const id = findPath(children, pending.selected);
+      if (id !== null) {
+        pending.selected = null;
+        if (selectedId.current === null) revealElement(id, true);
+      }
+    }
+    const found = new Map(checkedRef.current);
+    pending.checked = pending.checked.filter(path => {
+      const id = findPath(children, path);
+      const row = id === null ? undefined : index.get(id)?.[0];
+      if (row) found.set(row.id, row);
+      return !row;
+    });
+    if (found.size !== checkedRef.current.size) { checkedRef.current = found; setChecked(found); sendHighlights(); }
+    const settled = pulse?.status.partial === false && Date.now() - pending.started > 2000;
+    if ((!pending.selected && !pending.checked.length) || settled || Date.now() - pending.started > RESTORE_TIMEOUT) restore.current = null;
+  }, [children, sessionId, connected, pulse?.status.partial]);
 
   useEffect(() => {
     if (!pickedElement) return;
@@ -543,9 +618,10 @@ function App() {
   }
 
   const state = pulse?.status;
-  const selectedState = selected !== null && (!index.has(selected) || unavailable.has(selected) || state?.connection === "Unavailable")
+  const selectedState = selected !== null && (!index.has(selected) || unavailable.has(selected) || (pulse != null && !connected))
     ? "Unavailable" : selected !== null && index.get(selected)?.[1] === "Stale" ? "Possibly stale" : undefined;
-  const statusText = state?.connection === "Unavailable" ? "Target unavailable" : state?.paused ? "Paused" : connected ? "Connected" : "No target";
+  const statusText = state?.connection === "Waiting" ? "Waiting for target" : state?.connection === "Unavailable" ? "Target unavailable"
+    : state?.paused ? "Paused" : connected ? "Connected" : "No target";
   const pendingLabel = connected && (state?.partial || state?.pending) ? `${state.partial ? "Indexing" : "Refreshing"} · ${state.pending} pending` : undefined;
   const highlightItems = Array.from(checked, ([id, row]) => ({ key: String(id), name: label(index.get(id)?.[0] ?? row),
     description: !connected || !index.has(id) ? "Unavailable" : highlightStatus[id] }));
@@ -562,8 +638,15 @@ function App() {
       <span role="status">Click a window to attach. <kbd>Esc</kbd> cancels.</span>
       <button type="button" className="text-button" onClick={() => setWindowPicking(false)}>Cancel</button>
     </div>}
+    {state?.connection === "Waiting" && page === "inspector" && <div className="picker-instructions waiting-bar">
+      <span role="status">{state.error ?? "The target closed. Waiting for it to reopen."}</span>
+      <span className="tools"><button type="button" className="text-button" onClick={openTargets}>Choose another target</button>
+        <button type="button" className="text-button" onClick={disconnect}>Disconnect</button></span>
+    </div>}
+    {!notice && info && <div className="notice info" role="status"><span>{info}</span><button aria-label="Dismiss" className="icon-button" onClick={() => setInfo("")}><Icon name="close"/></button></div>}
     {notice && <div className="notice" role="status"><span>{notice}</span><button aria-label="Dismiss" className="icon-button" onClick={() => setNotice("")}><Icon name="close"/></button></div>}
     {page === "targets" && <TargetPicker targets={targets} query={targetQuery} onQuery={setTargetQuery}
+      recent={recent} openRecent={item => void openRecent(item)} forgetRecent={forgetRecent}
       choice={choice} onChoice={setChoice} selectedScope={targetScope} onScope={setTargetScope}
       loading={targetsLoading || attaching} error={targetsError} refresh={() => void reloadTargets()} connect={key => void connect(key)}
       cancel={target ? showWorkspace : undefined}
