@@ -2,6 +2,7 @@ use crate::picker::{PickerHit, PickerPoint};
 use crate::platform::overlay::{self, Mark, Overlay, OverlayStyle, Selection};
 use crate::platform::{self, Automation, Target};
 use crate::scheduler::{Priority, Scheduler};
+use crate::target_spec::{Match, TargetSpec};
 use crate::tracking::{Properties, WatchPin};
 use crate::{
     Diagnostics, Element, ElementId, Freshness, Index, Results, SearchFilter, Visibility,
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uiautomation::UIElement;
 
 type Res<T> = Result<T, String>;
@@ -25,6 +26,8 @@ pub struct Config {
     pub tree_view: TreeView,
     pub background: bool,
     pub events: bool,
+    /// Wait for the target to reopen and reattach to it when it closes.
+    pub reconnect: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +47,7 @@ impl Default for Config {
             tree_view: TreeView::Raw,
             background: true,
             events: true,
+            reconnect: true,
         }
     }
 }
@@ -54,8 +58,17 @@ pub enum Connection {
     Indexing,
     Refreshing,
     Current,
+    /// The target closed and the session is waiting for it to reopen.
+    Waiting,
     Unavailable,
     Detached,
+}
+
+impl Connection {
+    /// Whether the session is connected to a running target.
+    pub fn is_live(self) -> bool {
+        !matches!(self, Self::Waiting | Self::Unavailable | Self::Detached)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,9 +133,32 @@ struct SessionData {
     highlight_status: Mutex<BTreeMap<ElementId, String>>,
     attached_at: Instant,
     config: Config,
+    successor: Mutex<Option<Session>>,
 }
 
 impl Session {
+    fn new(id: u64, target: Target, config: Config) -> Self {
+        Self(Arc::new(SessionData {
+            id,
+            target,
+            index: Index::default(),
+            status: Mutex::new(Status {
+                connection: Connection::Indexing,
+                partial: true,
+                indexed: 0,
+                pending: 0,
+                error: None,
+                event_warning: false,
+                paused: !config.background,
+            }),
+            diagnostics: Mutex::new(Diagnostics::default()),
+            highlight_status: Mutex::new(BTreeMap::new()),
+            attached_at: Instant::now(),
+            config,
+            successor: Mutex::new(None),
+        }))
+    }
+
     pub fn id(&self) -> u64 {
         self.0.id
     }
@@ -184,6 +220,11 @@ impl Session {
         self.0.diagnostics.lock().unwrap().last_update
     }
 
+    /// The session that replaced this one after its target reopened.
+    pub fn successor(&self) -> Option<Session> {
+        self.0.successor.lock().unwrap().clone()
+    }
+
     fn error(&self, error: impl Into<String>) {
         self.0.diagnostics.lock().unwrap().error(error.into());
     }
@@ -225,7 +266,7 @@ enum Command {
 
 pub struct Backend {
     sender: mpsc::Sender<Command>,
-    next_request: AtomicU64,
+    next_request: Arc<AtomicU64>,
     session: Option<Session>,
     config: Config,
     overlay: Overlay,
@@ -241,13 +282,15 @@ impl Backend {
         let (sender, receiver) = mpsc::channel();
         let overlay = Overlay::new()?;
         let renderer = overlay.clone();
+        let next_request = Arc::new(AtomicU64::new(1));
+        let ids = Arc::clone(&next_request);
         thread::Builder::new()
             .name("uia-mta".into())
-            .spawn(move || run(receiver, &renderer))
+            .spawn(move || run(receiver, &renderer, &ids))
             .map_err(|error| format!("Starting UIA worker: {error}"))?;
         Ok(Self {
             sender,
-            next_request: AtomicU64::new(1),
+            next_request,
             session: None,
             config,
             overlay,
@@ -256,6 +299,25 @@ impl Backend {
 
     pub fn targets(&self) -> Res<Vec<Target>> {
         platform::targets()
+    }
+
+    /// Finds the running target that `spec` describes.
+    pub fn resolve(&self, spec: &TargetSpec) -> Res<Match<Target>> {
+        Ok(spec.resolve(platform::targets()?, Target::spec))
+    }
+
+    /// Adopts the session that replaced the current one after its target
+    /// reopened. Call this periodically; it returns the new session once.
+    pub fn poll_reattach(&mut self) -> Option<Session> {
+        let mut next = self.session.as_ref()?.successor()?;
+        while let Some(later) = next.successor() {
+            next = later;
+        }
+        self.overlay.clear();
+        self.overlay.watch_session(next.id());
+        self.picker_preview(None);
+        self.session = Some(next.clone());
+        Some(next)
     }
     pub fn session(&self) -> Option<&Session> {
         self.session.as_ref()
@@ -302,24 +364,11 @@ impl Backend {
     }
 
     pub fn attach(&mut self, target: Target) -> Res<Session> {
-        let session = Session(Arc::new(SessionData {
-            id: self.next_request.fetch_add(1, Ordering::Relaxed),
+        let session = Session::new(
+            self.next_request.fetch_add(1, Ordering::Relaxed),
             target,
-            index: Index::default(),
-            status: Mutex::new(Status {
-                connection: Connection::Indexing,
-                partial: true,
-                indexed: 0,
-                pending: 0,
-                error: None,
-                event_warning: false,
-                paused: !self.config.background,
-            }),
-            diagnostics: Mutex::new(Diagnostics::default()),
-            highlight_status: Mutex::new(BTreeMap::new()),
-            attached_at: Instant::now(),
-            config: self.config,
-        }));
+            self.config,
+        );
         self.send(Command::Attach(session.clone()))?;
         if let Some(old) = &self.session {
             old.close(Connection::Detached, None);
@@ -529,6 +578,36 @@ struct Attached {
     interactive: Option<InteractiveHighlights>,
     watches: BTreeMap<ElementId, WatchPin>,
     samples: HashMap<ElementId, (Instant, Res<TrackedSample>)>,
+    seen: Seen,
+    /// Why the target was lost, shown while waiting for it to reopen.
+    lost: String,
+}
+
+/// Targets that already existed at the last healthy topology poll. They are
+/// not candidates for reattachment: they are other instances, not the reopened target.
+#[derive(Clone, Default)]
+struct Seen {
+    windows: HashSet<isize>,
+    pids: HashSet<u32>,
+    /// FILETIME of the poll. Processes created later are new even if their PID was reused.
+    at: u64,
+}
+
+impl Seen {
+    fn includes(&self, target: &Target) -> bool {
+        match target.window {
+            Some(handle) => self.windows.contains(&handle),
+            None => self.pids.contains(&target.pid) && target.born < self.at,
+        }
+    }
+}
+
+fn filetime_now() -> u64 {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    UNIX_EPOCH_AS_FILETIME + (since.as_nanos() / 100) as u64
 }
 
 #[derive(Clone)]
@@ -562,7 +641,7 @@ struct InteractiveHighlights {
     submitted: Vec<Mark>,
 }
 
-fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
+fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay, ids: &AtomicU64) {
     // Drop Attached (COM elements) before Automation (the COM apartment).
     let automation = Automation::new();
     let mut active: Option<Attached> = None;
@@ -585,12 +664,18 @@ fn run(receiver: mpsc::Receiver<Command>, overlay: &Overlay) {
         }
         turns = turns.wrapping_add(1);
         if let (Ok(automation), Some(attached)) = (&automation, &mut active) {
-            if matches!(
-                attached.session.status().connection,
-                Connection::Detached | Connection::Unavailable
-            ) {
-                active = None;
-                continue;
+            match attached.session.status().connection {
+                Connection::Detached | Connection::Unavailable => {
+                    active = None;
+                    continue;
+                }
+                Connection::Waiting => {
+                    if let Some(next) = attached.reconnect(ids) {
+                        active = Some(next);
+                        continue;
+                    }
+                }
+                _ => {}
             }
             scan_turns = scan_turns.wrapping_add(1);
             if attached.tick(automation, scan_turns.is_multiple_of(8)) {
@@ -646,10 +731,7 @@ fn handle(
         Command::Selection(session) => {
             if let (Ok(automation), Some(attached)) = (automation, active.as_mut())
                 && attached.session.id() == session
-                && !matches!(
-                    attached.session.status().connection,
-                    Connection::Unavailable | Connection::Detached
-                )
+                && attached.session.status().connection.is_live()
                 && let Some(selection) = overlay.take_selection()
             {
                 attached.update_selection(automation, selection);
@@ -659,10 +741,7 @@ fn handle(
             let result = match (automation, active.as_mut()) {
                 (Ok(automation), Some(attached))
                     if attached.session.id() == session
-                        && !matches!(
-                            attached.session.status().connection,
-                            Connection::Unavailable | Connection::Detached
-                        ) =>
+                        && attached.session.status().connection.is_live() =>
                 {
                     attached.pick_element(automation, point, refresh)
                 }
@@ -673,10 +752,7 @@ fn handle(
         Command::Live(id, operation, sender) => {
             let result = match (automation, active.as_mut().filter(|a| a.session.id() == id)) {
                 (Ok(automation), Some(attached))
-                    if !matches!(
-                        attached.session.status().connection,
-                        Connection::Detached | Connection::Unavailable
-                    ) =>
+                    if attached.session.status().connection.is_live() =>
                 {
                     let start = Instant::now();
                     let result = attached.live(automation, operation);
@@ -696,6 +772,11 @@ fn handle(
                     } else {
                         result
                     }
+                }
+                (_, Some(attached))
+                    if attached.session.status().connection == Connection::Waiting =>
+                {
+                    Err("The target closed. Waiting for it to reopen.".into())
                 }
                 _ => Err("The target session is unavailable.".into()),
             };
@@ -728,12 +809,83 @@ impl Attached {
             interactive: None,
             watches: BTreeMap::new(),
             samples: HashMap::new(),
+            seen: Seen::default(),
+            lost: String::new(),
         }
+    }
+
+    /// Releases the live state of a target that closed and starts waiting
+    /// for it to reopen, or marks the session unavailable.
+    fn lose(&mut self, reason: &str) {
+        if !self.config.reconnect {
+            self.session
+                .close(Connection::Unavailable, Some(reason.into()));
+            return;
+        }
+        let message = format!(
+            "{reason} Waiting for {} to reopen.",
+            self.session.target().spec().describe()
+        );
+        self.session
+            .close(Connection::Waiting, Some(message.clone()));
+        // Keep the stale index for browsing, but drop the dead UIA elements,
+        // watches, and outlines. Dropping the old state clears its outlines.
+        let mut fresh = Attached::new(self.session.clone(), self.overlay.clone());
+        fresh.config = self.config;
+        fresh.seen = std::mem::take(&mut self.seen);
+        fresh.lost = message;
+        drop(std::mem::replace(self, fresh));
+    }
+
+    /// While waiting, looks for the reopened target. Returns the attachment
+    /// for the new session when exactly one new target matches.
+    fn reconnect(&mut self, ids: &AtomicU64) -> Option<Attached> {
+        let now = Instant::now();
+        if now < self.next_poll {
+            return None;
+        }
+        self.next_poll = now + WINDOW_POLL;
+        let targets = match platform::targets() {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.session.error(error);
+                return None;
+            }
+        };
+        let fresh = targets
+            .into_iter()
+            .filter(|target| !self.seen.includes(target))
+            .collect();
+        let spec = self.session.target().spec();
+        let message = match spec.resolve(fresh, Target::spec) {
+            Match::Found(target) => {
+                let session =
+                    Session::new(ids.fetch_add(1, Ordering::Relaxed), target, self.config);
+                *self.session.0.successor.lock().unwrap() = Some(session.clone());
+                return Some(Attached::new(session, self.overlay.clone()));
+            }
+            Match::Missing => self.lost.clone(),
+            Match::Ambiguous(_) => format!(
+                "Several new targets match {}. Choose one from the target list.",
+                spec.describe()
+            ),
+        };
+        let mut status = self.session.0.status.lock().unwrap();
+        if status.connection == Connection::Waiting && status.error.as_ref() != Some(&message) {
+            status.error = Some(message);
+        }
+        None
     }
 
     fn configure(&mut self, config: Config) {
         let previous = self.config;
         self.config = config;
+        if !config.reconnect {
+            let mut status = self.session.0.status.lock().unwrap();
+            if status.connection == Connection::Waiting {
+                status.connection = Connection::Unavailable;
+            }
+        }
         let now = Instant::now();
         for root in self.windows.values_mut() {
             if previous.events != config.events {
@@ -760,10 +912,7 @@ impl Attached {
     fn update_status(&self) {
         let mut status = self.session.0.status.lock().unwrap();
         status.paused = !self.config.background;
-        if matches!(
-            status.connection,
-            Connection::Unavailable | Connection::Detached
-        ) {
+        if !status.connection.is_live() {
             return;
         }
         status.partial =
@@ -799,23 +948,33 @@ impl Attached {
         let pid = target.pid;
         let selected = target.window;
         if platform::process_info(pid, false).map(|(born, _)| born) != Some(target.born) {
-            self.session.close(
-                Connection::Unavailable,
-                Some("The target process exited or restarted.".into()),
-            );
+            self.lose("The target process exited or restarted.");
             return Ok(());
         }
-        let found: Vec<_> = platform::enumerate()?
+        let at = filetime_now();
+        let windows = platform::enumerate()?;
+        let seen = Seen {
+            windows: windows
+                .iter()
+                .filter(|w| w.visible && !w.title.is_empty())
+                .map(|w| w.handle)
+                .collect(),
+            pids: windows
+                .iter()
+                .filter(|w| w.visible && !w.title.is_empty())
+                .map(|w| w.pid)
+                .collect(),
+            at,
+        };
+        let found: Vec<_> = windows
             .into_iter()
             .filter(|w| w.pid == pid && selected.is_none_or(|handle| handle == w.handle))
             .collect();
         if selected.is_some() && found.is_empty() {
-            self.session.close(
-                Connection::Unavailable,
-                Some("The selected window closed.".into()),
-            );
+            self.lose("The selected window closed.");
             return Ok(());
         }
+        self.seen = seen;
         let removed: Vec<_> = self
             .windows
             .iter()
@@ -925,10 +1084,7 @@ impl Attached {
     }
 
     fn tick(&mut self, automation: &Automation, oldest: bool) -> bool {
-        if matches!(
-            self.session.status().connection,
-            Connection::Unavailable | Connection::Detached
-        ) {
+        if !self.session.status().connection.is_live() {
             return false;
         }
         let now = Instant::now();
@@ -1351,7 +1507,7 @@ impl Attached {
                 let now = Instant::now();
                 if branch.is_none() && self.windows.is_empty() {
                     self.topology(now)?;
-                    if self.session.status().connection == Connection::Unavailable {
+                    if !self.session.status().connection.is_live() {
                         return Err("The target session is unavailable.".into());
                     }
                 }
@@ -2161,7 +2317,7 @@ mod tests {
         });
         let mut backend = Backend {
             sender,
-            next_request: AtomicU64::new(1),
+            next_request: Arc::new(AtomicU64::new(1)),
             session: None,
             config: Config::default(),
             overlay: Overlay::new().unwrap(),
@@ -2192,5 +2348,66 @@ mod tests {
         assert_eq!(next.search("save").total, 0);
         release.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    fn test_target(pid: u32, window: Option<isize>, born: u64) -> Target {
+        Target {
+            pid,
+            label: "Test".into(),
+            scope: if window.is_some() {
+                Scope::Window
+            } else {
+                Scope::Process
+            },
+            born,
+            window,
+            spec: crate::TargetSpec::default(),
+        }
+    }
+
+    #[test]
+    fn targets_that_existed_before_the_loss_are_not_reattachment_candidates() {
+        let seen = Seen {
+            windows: [10].into(),
+            pids: [1].into(),
+            at: 500,
+        };
+        assert!(seen.includes(&test_target(1, Some(10), 100)));
+        assert!(!seen.includes(&test_target(1, Some(11), 100)));
+        assert!(seen.includes(&test_target(1, None, 100)));
+        // A process created after the poll is new even when it reuses a PID.
+        assert!(!seen.includes(&test_target(1, None, 600)));
+        assert!(!seen.includes(&test_target(2, None, 100)));
+    }
+
+    #[test]
+    fn the_client_adopts_the_session_that_replaced_a_reopened_target() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut backend = Backend {
+            sender,
+            next_request: Arc::new(AtomicU64::new(1)),
+            session: None,
+            config: Config::default(),
+            overlay: Overlay::new().unwrap(),
+        };
+        assert!(backend.poll_reattach().is_none());
+        let first = backend.attach(test_target(1, None, 0)).unwrap();
+        assert!(backend.poll_reattach().is_none());
+        let second = Session::new(10, test_target(2, None, 1), Config::default());
+        let third = Session::new(11, test_target(3, None, 2), Config::default());
+        *second.0.successor.lock().unwrap() = Some(third.clone());
+        *first.0.successor.lock().unwrap() = Some(second);
+        assert_eq!(backend.poll_reattach().map(|s| s.id()), Some(third.id()));
+        assert_eq!(backend.session().map(Session::id), Some(third.id()));
+        assert!(backend.poll_reattach().is_none());
+    }
+
+    #[test]
+    fn waiting_sessions_are_not_live() {
+        assert!(Connection::Indexing.is_live());
+        assert!(Connection::Current.is_live());
+        assert!(!Connection::Waiting.is_live());
+        assert!(!Connection::Unavailable.is_live());
+        assert!(!Connection::Detached.is_live());
     }
 }

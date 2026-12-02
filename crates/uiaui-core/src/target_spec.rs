@@ -108,7 +108,7 @@ impl TargetSpec {
             .into_iter()
             .filter_map(|candidate| Some((self.score(spec(&candidate))?, candidate)))
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         match ranked.as_slice() {
             [] => Match::Missing,
             [_] => Match::Found(ranked.pop().unwrap().1),
