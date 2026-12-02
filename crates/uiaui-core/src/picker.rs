@@ -352,6 +352,7 @@ mod tests {
                 scope: crate::Scope::Window,
                 born: 0,
                 window: Some(1),
+                spec: crate::TargetSpec::default(),
             },
             once,
         }

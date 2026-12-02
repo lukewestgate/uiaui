@@ -1,4 +1,4 @@
-use crate::{Element, TreeView, Visibility};
+use crate::{Element, Scope, TargetSpec, TreeView, Visibility};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
@@ -6,15 +6,19 @@ use uiautomation::core::UICacheRequest;
 use uiautomation::types::{ControlType, Handle, UIProperty};
 use uiautomation::variants::{Value, Variant};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, STILL_ACTIVE};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, STILL_ACTIVE,
+};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{BOOL, Interface, PWSTR};
 
@@ -23,12 +27,6 @@ mod events;
 pub(crate) mod overlay;
 pub(crate) use events::{Subscription, cached_runtime};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Process,
-    Window,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub pid: u32,
@@ -36,6 +34,14 @@ pub struct Target {
     pub scope: Scope,
     pub(crate) born: u64,
     pub(crate) window: Option<isize>,
+    pub(crate) spec: TargetSpec,
+}
+
+impl Target {
+    /// What identifies this target across restarts of its application.
+    pub fn spec(&self) -> &TargetSpec {
+        &self.spec
+    }
 }
 
 pub(crate) struct Window {
@@ -76,7 +82,8 @@ pub(crate) fn enumerate() -> Result<Vec<Window>, String> {
     Ok(windows)
 }
 
-pub(crate) fn process_info(pid: u32, with_name: bool) -> Option<(u64, Option<String>)> {
+/// Returns the process creation time and, when `with_path` is set, its executable path.
+pub(crate) fn process_info(pid: u32, with_path: bool) -> Option<(u64, Option<String>)> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut created, mut exited, mut kernel, mut user) = (
@@ -88,7 +95,7 @@ pub(crate) fn process_info(pid: u32, with_name: bool) -> Option<(u64, Option<Str
         let times = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
         let mut exit_code = 0;
         let exit = GetExitCodeProcess(process, &mut exit_code);
-        let name = if with_name {
+        let path = if with_path {
             let mut path = vec![0u16; 32768];
             let mut len = path.len() as u32;
             QueryFullProcessImageNameW(
@@ -99,11 +106,6 @@ pub(crate) fn process_info(pid: u32, with_name: bool) -> Option<(u64, Option<Str
             )
             .ok()
             .map(|_| String::from_utf16_lossy(&path[..len as usize]))
-            .and_then(|path| {
-                Path::new(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
         } else {
             None
         };
@@ -115,7 +117,7 @@ pub(crate) fn process_info(pid: u32, with_name: bool) -> Option<(u64, Option<Str
         }
         Some((
             (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-            name,
+            path,
         ))
     }
 }
@@ -128,28 +130,103 @@ pub(crate) fn targets() -> Result<Vec<Target>, String> {
     {
         groups.entry(window.pid).or_default().push(window);
     }
+    let com = ComScope::enter();
     let mut targets = Vec::new();
     for (pid, windows) in groups {
-        let Some((born, name)) = process_info(pid, true) else {
+        let Some((born, path)) = process_info(pid, true) else {
             continue;
         };
-        let label = name.unwrap_or_else(|| windows[0].title.clone());
+        let executable = path
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let label = if executable.is_empty() {
+            windows[0].title.clone()
+        } else {
+            executable.clone()
+        };
         targets.push(Target {
             pid,
-            label,
+            label: label.clone(),
             scope: Scope::Process,
             born,
             window: None,
+            spec: TargetSpec {
+                scope: Scope::Process,
+                executable: executable.clone(),
+                path: path.clone(),
+                app_id: None,
+                class: None,
+                title: label,
+            },
         });
         targets.extend(windows.into_iter().map(|w| Target {
             pid,
-            label: w.title,
+            label: w.title.clone(),
             scope: Scope::Window,
             born,
             window: Some(w.handle),
+            spec: TargetSpec {
+                scope: Scope::Window,
+                executable: executable.clone(),
+                path: path.clone(),
+                app_id: com.as_ref().and_then(|_| window_app_id(w.handle)),
+                class: window_class(w.handle),
+                title: w.title,
+            },
         }));
     }
     Ok(targets)
+}
+
+fn window_class(handle: isize) -> Option<String> {
+    let mut class = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd(handle), &mut class) }.max(0) as usize;
+    (len > 0).then(|| String::from_utf16_lossy(&class[..len]))
+}
+
+// System.AppUserModel.ID
+const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+/// The window's explicit AppUserModelID. Packaged apps hosted by
+/// ApplicationFrameHost.exe set it, which tells them apart.
+fn window_app_id(handle: isize) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd(handle)).ok()?;
+        let mut value = store.GetValue(&APP_USER_MODEL_ID).ok()?;
+        let text = PropVariantToBSTR(&value).ok().map(|text| text.to_string());
+        let _ = PropVariantClear(&mut value);
+        text.filter(|text| !text.is_empty())
+    }
+}
+
+/// Initializes COM on the calling thread for its lifetime when it is not
+/// initialized already. `None` means COM is unavailable on this thread.
+struct ComScope {
+    owned: bool,
+}
+
+impl ComScope {
+    fn enter() -> Option<Self> {
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result == RPC_E_CHANGED_MODE {
+            Some(Self { owned: false })
+        } else {
+            result.ok().ok().map(|_| Self { owned: true })
+        }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { CoUninitialize() }
+        }
+    }
 }
 
 pub(crate) fn hwnd(handle: isize) -> HWND {
