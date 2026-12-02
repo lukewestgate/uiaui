@@ -8,5 +8,6 @@ name = "uiaui"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-uiaui-core = { path = "../uiaui-core" }
+uiaui-core = { path = "../uiaui-core", features = ["serde"] }
+serde_json = "1"
 rustyline = { version = "19.0.0", default-features = false }

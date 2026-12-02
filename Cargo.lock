@@ -4125,6 +4125,7 @@ name = "uiaui-cli"
 version = "0.2.0"
 dependencies = [
  "rustyline",
+ "serde_json",
  "uiaui-core",
 ]
 
